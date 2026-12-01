@@ -350,6 +350,69 @@ func (m *Manager) Clear() error {
 	return nil
 }
 
+// ErrUserAuthRequired indicates the active Spotify credential does not represent
+// a logged-in Spotify user (e.g., unauthenticated or Client Credentials app-only auth).
+var ErrUserAuthRequired = errors.New("browsing your Spotify library requires Full Account (OAuth PKCE) or a user access token")
+
+// ListUserPlaylists fetches the signed-in user's owned and followed playlists
+// (including private and collaborative playlists) using zmb3/spotify/v2.
+func (m *Manager) ListUserPlaylists(ctx context.Context) ([]dj.PlaylistSummary, error) {
+	m.mu.RLock()
+	client := m.client
+	method := m.method
+	m.mu.RUnlock()
+
+	if client == nil || method == "client_credentials" {
+		return nil, ErrUserAuthRequired
+	}
+
+	const (
+		pageLimit   = 50
+		maxReturned = 200
+	)
+	playlists := make([]dj.PlaylistSummary, 0, pageLimit)
+	for offset := 0; len(playlists) < maxReturned; offset += pageLimit {
+		page, err := client.CurrentUsersPlaylists(
+			ctx,
+			spotify.Limit(pageLimit),
+			spotify.Offset(offset),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("list spotify playlists offset=%d: %w", offset, err)
+		}
+		for _, pl := range page.Playlists {
+			owner := pl.Owner.DisplayName
+			if owner == "" {
+				owner = pl.Owner.ID
+			}
+			imageURL := ""
+			if len(pl.Images) > 0 {
+				imageURL = pl.Images[0].URL
+				for _, img := range pl.Images {
+					if img.Width >= 64 && img.Width <= 320 {
+						imageURL = img.URL
+						break
+					}
+				}
+			}
+			playlists = append(playlists, dj.PlaylistSummary{
+				ID:            string(pl.ID),
+				URI:           string(pl.URI),
+				Name:          pl.Name,
+				Owner:         owner,
+				TrackCount:    int(pl.Tracks.Total),
+				ImageURL:      imageURL,
+				Public:        pl.IsPublic,
+				Collaborative: pl.Collaborative,
+			})
+		}
+		if len(page.Playlists) < pageLimit || offset+len(page.Playlists) >= int(page.Total) {
+			break
+		}
+	}
+	return playlists, nil
+}
+
 // FetchPlaylist loads a Spotify playlist by URI, web URL, or raw playlist ID using zmb3/spotify/v2.
 func (m *Manager) FetchPlaylist(ctx context.Context, playlistRef string) (string, []dj.PlaylistTrack, error) {
 	m.mu.RLock()

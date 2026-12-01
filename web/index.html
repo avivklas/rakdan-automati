@@ -277,7 +277,7 @@
       </div>
     </section>
 
-    <!-- Playlist Loader & Live Queue -->
+    <!-- Playlist Loader, Spotify Library Browser & Live Queue -->
     <section class="panel queue-panel" aria-label="Playlist and Queue">
       <div class="queue-controls">
         <form id="form-playlist" class="playlist-form">
@@ -287,7 +287,8 @@
             placeholder="Paste Spotify Playlist URI or URL (spotify:playlist:...)"
             aria-label="Spotify Playlist URI or URL"
           />
-          <button id="btn-load-playlist" class="btn btn-primary" type="submit">Load Playlist</button>
+          <button id="btn-load-playlist" class="btn btn-primary" type="submit">Load URI</button>
+          <button id="btn-toggle-library" class="btn btn-subtle" type="button" aria-expanded="false">My Playlists</button>
           <button id="btn-load-demo" class="btn btn-subtle" type="button" title="Load built-in 6-track electronic party set for immediate live DSP & beatmatching">
             Demo Party Set
           </button>
@@ -300,13 +301,40 @@
         </div>
       </div>
 
+      <!-- Browse Owned / Private / Followed Spotify Playlists -->
+      <div id="library-browser" class="library-browser hidden" aria-label="My Spotify Playlists">
+        <div class="library-toolbar">
+          <div class="library-title-group">
+            <h3>My Spotify Playlists</h3>
+            <span id="library-count" class="mono queue-count"></span>
+          </div>
+          <div class="library-actions">
+            <input
+              id="input-library-search"
+              class="library-search"
+              type="search"
+              placeholder="Filter playlists..."
+              aria-label="Filter Spotify playlists"
+            />
+            <div class="filter-pills" role="group" aria-label="Playlist Visibility Filter">
+              <button id="filter-all" class="filter-btn active" data-filter="all" type="button">All</button>
+              <button id="filter-private" class="filter-btn" data-filter="private" type="button">Private</button>
+            </div>
+            <button id="btn-refresh-library" class="btn btn-ghost" type="button">Refresh</button>
+          </div>
+        </div>
+        <div id="library-grid" class="library-grid">
+          <div class="library-empty">Click <strong>Refresh</strong> to load your Spotify playlists.</div>
+        </div>
+      </div>
+
       <div class="queue-header">
         <h2 id="playlist-title">Active Queue</h2>
         <span id="queue-count" class="mono queue-count">0 tracks</span>
       </div>
 
       <div id="queue-list" class="queue-list">
-        <div class="queue-empty">No tracks queued yet. Load a Spotify playlist or tap <strong>Demo Party Set</strong> to start the autonomous DJ.</div>
+        <div class="queue-empty">No tracks queued yet. Select one of your playlists, paste a Spotify URI, or tap <strong>Demo Party Set</strong>.</div>
       </div>
     </section>
   </div>

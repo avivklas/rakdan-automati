@@ -9,6 +9,13 @@
   let wsReconnectTimer = null;
   let authPanelAutoOpened = false;
   let monitorActive = false;
+  let libraryPlaylists = [];
+  let libraryLoaded = false;
+  let libraryRequiresUserAuth = false;
+  let libraryFilter = "all"; // "all" | "private"
+  let librarySearch = "";
+  let lastAuthKey = "";
+  let lastRenderedLibraryURI = "";
 
   // Pre-fill a Spotify-compliant Redirect URI:
   // Spotify allows https:// anywhere, and http:// ONLY on explicit loopback literal 127.0.0.1.
@@ -321,6 +328,21 @@
       $("auth-panel").classList.remove("hidden");
     }
 
+    const authKey = `${Boolean(auth.authenticated)}:${auth.method || ""}`;
+    if (authKey !== lastAuthKey) {
+      lastAuthKey = authKey;
+      if (auth.authenticated && auth.method !== "client_credentials") {
+        $("library-browser").classList.remove("hidden");
+        $("btn-toggle-library").setAttribute("aria-expanded", "true");
+        loadUserPlaylists();
+      } else if (!$("library-browser").classList.contains("hidden")) {
+        loadUserPlaylists();
+      }
+    } else if (libraryLoaded && !$("library-browser").classList.contains("hidden") && (snap.playlist_uri || "") !== lastRenderedLibraryURI) {
+      lastRenderedLibraryURI = snap.playlist_uri || "";
+      renderLibraryGrid();
+    }
+
     // Decks
     renderDeck("a", snap.deck_a || {}, snap.active_deck === "A", snap.current_plan, "#e89b3c");
     renderDeck("b", snap.deck_b || {}, snap.active_deck === "B", snap.current_plan, "#2fb4b8");
@@ -524,6 +546,140 @@
     } catch (err) {
       $("status-message").textContent = err.message;
     }
+  });
+
+  // --- My Spotify Playlists Browser ---
+  function renderLibraryGrid() {
+    const grid = $("library-grid");
+    const countEl = $("library-count");
+
+    if (libraryRequiresUserAuth) {
+      countEl.textContent = "OAuth required";
+      grid.innerHTML = `
+        <div class="library-empty">
+          <span>Sign in with your Spotify account (<strong>Full Account — OAuth PKCE</strong>) to browse and select your private &amp; followed playlists.</span>
+          <button id="btn-library-open-oauth" class="btn btn-primary" type="button">Sign in with OAuth PKCE</button>
+        </div>
+      `;
+      const openBtn = $("btn-library-open-oauth");
+      if (openBtn) {
+        openBtn.addEventListener("click", () => {
+          $("auth-panel").classList.remove("hidden");
+          switchAuthTab("oauth");
+          $("auth-panel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      }
+      return;
+    }
+
+    const q = librarySearch.trim().toLowerCase();
+    const filtered = libraryPlaylists.filter((pl) => {
+      if (libraryFilter === "private" && pl.public) return false;
+      if (!q) return true;
+      return (
+        (pl.name || "").toLowerCase().includes(q) ||
+        (pl.owner || "").toLowerCase().includes(q)
+      );
+    });
+
+    const privCount = libraryPlaylists.filter((p) => !p.public).length;
+    countEl.textContent = `${filtered.length} shown · ${privCount} private`;
+
+    if (filtered.length === 0) {
+      grid.innerHTML = `<div class="library-empty">${libraryPlaylists.length === 0 ? "No Spotify playlists found on this account." : "No playlists match your filter."}</div>`;
+      return;
+    }
+
+    const activeURI = lastSnapshot && lastSnapshot.playlist_uri ? lastSnapshot.playlist_uri : "";
+    grid.innerHTML = filtered
+      .map((pl) => {
+        const isActive = activeURI && (activeURI === pl.uri || activeURI.includes(pl.id));
+        const initials = (pl.name || "PL").trim().slice(0, 2).toUpperCase();
+        const thumb = pl.image_url
+          ? `<img class="library-thumb" src="${escapeHTML(pl.image_url)}" alt="" loading="lazy" />`
+          : `<div class="library-thumb" aria-hidden="true">${escapeHTML(initials)}</div>`;
+
+        const tags = [];
+        if (!pl.public) tags.push(`<span class="vis-tag private">PRIVATE</span>`);
+        if (pl.collaborative) tags.push(`<span class="vis-tag collab">COLLAB</span>`);
+
+        return `
+          <button class="library-card${isActive ? " is-active" : ""}" data-uri="${escapeHTML(pl.uri)}" data-name="${escapeHTML(pl.name)}" type="button">
+            ${thumb}
+            <div class="library-card-body">
+              <div class="library-card-title">${escapeHTML(pl.name)}</div>
+              <div class="library-card-meta">
+                ${tags.join("")}
+                <span>${pl.track_count} tracks · ${escapeHTML(pl.owner || "Spotify")}</span>
+              </div>
+            </div>
+          </button>
+        `;
+      })
+      .join("");
+
+    grid.querySelectorAll(".library-card").forEach((card) => {
+      card.addEventListener("click", async () => {
+        const uri = card.dataset.uri;
+        const name = card.dataset.name;
+        if (!uri) return;
+        $("input-playlist-uri").value = uri;
+        $("status-message").textContent = `Loading "${name}"...`;
+        try {
+          await postJSON("/api/playlist/load", { uri, mode: currentMode });
+        } catch (err) {
+          $("status-message").textContent = err.message;
+        }
+      });
+    });
+  }
+
+  async function loadUserPlaylists() {
+    const grid = $("library-grid");
+    const countEl = $("library-count");
+    countEl.textContent = "Loading...";
+    grid.innerHTML = `<div class="library-empty">Fetching your Spotify playlists...</div>`;
+    try {
+      const res = await fetch("/api/playlists");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load playlists (${res.status})`);
+      }
+      libraryRequiresUserAuth = Boolean(data.requires_user_auth);
+      libraryPlaylists = Array.isArray(data.playlists) ? data.playlists : [];
+      libraryLoaded = true;
+      renderLibraryGrid();
+    } catch (err) {
+      countEl.textContent = "Error";
+      grid.innerHTML = `<div class="library-empty">${escapeHTML(err.message)}</div>`;
+    }
+  }
+
+  $("btn-toggle-library").addEventListener("click", () => {
+    const panel = $("library-browser");
+    const opening = panel.classList.contains("hidden");
+    panel.classList.toggle("hidden", !opening);
+    $("btn-toggle-library").setAttribute("aria-expanded", String(opening));
+    if (opening) {
+      loadUserPlaylists();
+    }
+  });
+
+  $("btn-refresh-library").addEventListener("click", () => {
+    loadUserPlaylists();
+  });
+
+  $("input-library-search").addEventListener("input", (e) => {
+    librarySearch = e.target.value || "";
+    renderLibraryGrid();
+  });
+
+  document.querySelectorAll(".filter-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      libraryFilter = btn.dataset.filter || "all";
+      document.querySelectorAll(".filter-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderLibraryGrid();
+    });
   });
 
   $("btn-load-demo").addEventListener("click", async () => {

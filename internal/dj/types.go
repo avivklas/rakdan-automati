@@ -126,6 +126,18 @@ type PlaylistTrack struct {
 	Played   bool          `json:"played"`
 }
 
+// PlaylistSummary represents a selectable Spotify playlist (private, collaborative, or public).
+type PlaylistSummary struct {
+	ID            string `json:"id"`
+	URI           string `json:"uri"`
+	Name          string `json:"name"`
+	Owner         string `json:"owner"`
+	TrackCount    int    `json:"track_count"`
+	ImageURL      string `json:"image_url,omitempty"`
+	Public        bool   `json:"public"`
+	Collaborative bool   `json:"collaborative"`
+}
+
 // AuthStatus summarizes the runtime Spotify credential state without leaking secrets.
 type AuthStatus struct {
 	Authenticated bool   `json:"authenticated"`

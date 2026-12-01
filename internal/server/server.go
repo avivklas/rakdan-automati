@@ -77,6 +77,7 @@ func (s *Server) registerRoutes() {
 
 	// Engine status & playlist management.
 	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/playlists", s.handleListPlaylists)
 	s.mux.HandleFunc("/api/playlist/load", s.handleLoadPlaylist)
 	s.mux.HandleFunc("/api/mode", s.handleSetMode)
 
@@ -220,6 +221,38 @@ func (s *Server) handleSpotifyLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.spotify.Clear()
 	writeJSON(w, http.StatusOK, map[string]any{"status": "disconnected", "auth": s.spotify.Status()})
+}
+
+func (s *Server) handleListPlaylists(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	playlists, err := s.spotify.ListUserPlaylists(ctx)
+	if err != nil {
+		if errors.Is(err, spotifyclient.ErrUserAuthRequired) {
+			st := s.spotify.Status()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"playlists":          []dj.PlaylistSummary{},
+				"total":              0,
+				"requires_user_auth": true,
+				"auth_method":        st.Method,
+				"message":            err.Error(),
+			})
+			return
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"playlists":          playlists,
+		"total":              len(playlists),
+		"requires_user_auth": false,
+	})
 }
 
 type loadPlaylistRequest struct {
