@@ -60,10 +60,13 @@
 
       <div id="auth-connected-bar" class="auth-connected hidden">
         <div>
-          <strong>Connected to Spotify</strong>
+          <strong id="auth-connected-title">Connected to Spotify</strong>
           <span id="auth-user-detail" class="mono"></span>
         </div>
-        <button id="btn-auth-logout" class="btn btn-danger-outline" type="button">Disconnect</button>
+        <div class="auth-connected-actions">
+          <button id="btn-auth-upgrade" class="btn btn-primary hidden" type="button">Upgrade to Full Account</button>
+          <button id="btn-auth-logout" class="btn btn-danger-outline" type="button">Disconnect</button>
+        </div>
       </div>
 
       <div class="auth-tabs" role="tablist">

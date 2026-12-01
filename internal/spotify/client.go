@@ -77,11 +77,15 @@ func (m *Manager) Status() dj.AuthStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	authOK := m.client != nil && (m.method == "client_credentials" || (m.token != nil && m.token.AccessToken != ""))
+	canList := authOK && m.method != "client_credentials"
 	st := dj.AuthStatus{
-		Authenticated: m.client != nil && (m.method == "client_credentials" || (m.token != nil && m.token.AccessToken != "")),
-		Method:        m.method,
-		UserDisplay:   m.userDisplay,
-		HasClientCred: m.clientID != "" && m.clientSecret != "",
+		Authenticated:  authOK,
+		CanListLibrary: canList,
+		Method:         m.method,
+		UserDisplay:    m.userDisplay,
+		ClientID:       m.clientID,
+		HasClientCred:  m.clientID != "" && m.clientSecret != "",
 	}
 	if m.token != nil && !m.token.Expiry.IsZero() {
 		st.TokenExpiry = m.token.Expiry.Format(time.RFC3339)
@@ -119,7 +123,7 @@ func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, c
 	m.token = tok
 	m.client = client
 	m.method = "client_credentials"
-	m.userDisplay = "Public Playlists (App Key)"
+	m.userDisplay = "App Key (Public Only)"
 	m.oauthState = ""
 	m.pkceVerifier = ""
 	_ = m.persistLocked()
@@ -129,12 +133,23 @@ func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, c
 
 // StartOAuthFlow configures runtime OAuth2 Authorization Code + PKCE (S256) flow and returns
 // the Spotify authorization URL. ClientSecret is optional when using PKCE.
+// If clientID or clientSecret are omitted, previously stored credentials are reused.
 // RedirectURL should be either http://127.0.0.1:<port>/callback (Spotify's permitted loopback
 // HTTP literal) or an https://... URL.
 func (m *Manager) StartOAuthFlow(clientID, clientSecret, redirectURL string) (string, error) {
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
 	redirectURL = strings.TrimSpace(redirectURL)
+
+	m.mu.RLock()
+	if clientID == "" {
+		clientID = m.clientID
+	}
+	if clientSecret == "" && clientID == m.clientID {
+		clientSecret = m.clientSecret
+	}
+	m.mu.RUnlock()
+
 	if clientID == "" {
 		return "", errors.New("client_id is required")
 	}

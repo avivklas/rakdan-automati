@@ -317,6 +317,10 @@ body {
   background: var(--signal-green);
 }
 
+.btn-dot.warn {
+  background: var(--signal-amber);
+}
+
 /* Auth Setup Panel */
 .panel-header {
   display: flex;
@@ -340,6 +344,7 @@ body {
 
 .auth-connected {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -349,6 +354,17 @@ body {
   border: 1px solid rgba(56, 178, 114, 0.25);
   border-radius: var(--radius-sm);
   font-size: 0.84rem;
+}
+
+.auth-connected.is-app-only {
+  background: rgba(232, 155, 60, 0.1);
+  border-color: rgba(232, 155, 60, 0.32);
+}
+
+.auth-connected-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .auth-connected span {

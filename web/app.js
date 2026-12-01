@@ -12,6 +12,7 @@
   let libraryPlaylists = [];
   let libraryLoaded = false;
   let libraryRequiresUserAuth = false;
+  let libraryAuthMethod = "";
   let libraryFilter = "all"; // "all" | "private"
   let librarySearch = "";
   let lastAuthKey = "";
@@ -317,15 +318,47 @@
 
     // Auth indicators
     const auth = snap.auth || {};
-    $("auth-dot").classList.toggle("on", Boolean(auth.authenticated));
-    $("auth-btn-label").textContent = auth.authenticated ? `Spotify: ${auth.user_display || "Connected"}` : "Spotify Setup";
-    $("auth-connected-bar").classList.toggle("hidden", !auth.authenticated);
+    const isAppOnly = Boolean(auth.authenticated && auth.method === "client_credentials");
+    const isFullUser = Boolean(auth.authenticated && !isAppOnly);
+
+    const authDot = $("auth-dot");
+    authDot.classList.toggle("on", isFullUser);
+    authDot.classList.toggle("warn", isAppOnly);
+
+    $("auth-btn-label").textContent = !auth.authenticated
+      ? "Spotify Setup"
+      : isAppOnly
+        ? "Spotify: App Key (Public Only)"
+        : `Spotify: ${auth.user_display || "Connected"}`;
+
+    const connBar = $("auth-connected-bar");
+    connBar.classList.toggle("hidden", !auth.authenticated);
+    connBar.classList.toggle("is-app-only", isAppOnly);
+    $("btn-auth-upgrade").classList.toggle("hidden", !isAppOnly);
+
     if (auth.authenticated) {
-      $("auth-user-detail").textContent = `${auth.user_display || "Authenticated"} (${auth.method || "token"})`;
+      $("auth-connected-title").textContent = isAppOnly
+        ? "Connected (App Key — Public Playlists Only)"
+        : "Connected to Spotify";
+      $("auth-user-detail").textContent = isAppOnly
+        ? "No Spotify user signed in · Upgrade to OAuth PKCE to browse private playlists"
+        : `${auth.user_display || "Authenticated"} · Full Library Access (${auth.method || "oauth"})`;
     } else if (!authPanelAutoOpened && (!snap.queue || snap.queue.length === 0)) {
       // Automatically surface Setup Panel on cold boot when unauthenticated & idle.
       authPanelAutoOpened = true;
       $("auth-panel").classList.remove("hidden");
+    }
+
+    // Auto-fill OAuth PKCE Client ID from already-configured Client ID for 1-click upgrade.
+    if (auth.client_id) {
+      const oauthClientInput = $("input-client-id");
+      if (oauthClientInput && !oauthClientInput.value) {
+        oauthClientInput.value = auth.client_id;
+      }
+      const ccClientInput = $("input-cc-client-id");
+      if (ccClientInput && !ccClientInput.value) {
+        ccClientInput.value = auth.client_id;
+      }
     }
 
     const authKey = `${Boolean(auth.authenticated)}:${auth.method || ""}`;
@@ -491,6 +524,11 @@
     }
   });
 
+  $("btn-auth-upgrade").addEventListener("click", () => {
+    switchAuthTab("oauth");
+    $("input-redirect-uri").focus();
+  });
+
   $("btn-auth-logout").addEventListener("click", async () => {
     try {
       await postJSON("/api/auth/spotify/logout");
@@ -554,11 +592,16 @@
     const countEl = $("library-count");
 
     if (libraryRequiresUserAuth) {
-      countEl.textContent = "OAuth required";
+      const isAppOnly = libraryAuthMethod === "client_credentials";
+      countEl.textContent = isAppOnly ? "App Key (public only)" : "OAuth required";
+      const explanation = isAppOnly
+        ? `You're connected via <strong>Quick Connect (App Key)</strong>, which only loads public playlists by URI because no Spotify user is signed in. Upgrade to <strong>Full Account (OAuth PKCE)</strong> to browse your private &amp; personal playlists (your Client ID is already pre-filled).`
+        : `Sign in with your Spotify account (<strong>Full Account — OAuth PKCE</strong>) to browse and select your private &amp; followed playlists.`;
+      const btnText = isAppOnly ? "Upgrade to Full Account (OAuth PKCE)" : "Sign in with OAuth PKCE";
       grid.innerHTML = `
         <div class="library-empty">
-          <span>Sign in with your Spotify account (<strong>Full Account — OAuth PKCE</strong>) to browse and select your private &amp; followed playlists.</span>
-          <button id="btn-library-open-oauth" class="btn btn-primary" type="button">Sign in with OAuth PKCE</button>
+          <span>${explanation}</span>
+          <button id="btn-library-open-oauth" class="btn btn-primary" type="button">${btnText}</button>
         </div>
       `;
       const openBtn = $("btn-library-open-oauth");
@@ -646,6 +689,7 @@
         throw new Error(data.error || `Failed to load playlists (${res.status})`);
       }
       libraryRequiresUserAuth = Boolean(data.requires_user_auth);
+      libraryAuthMethod = data.auth_method || "";
       libraryPlaylists = Array.isArray(data.playlists) ? data.playlists : [];
       libraryLoaded = true;
       renderLibraryGrid();
