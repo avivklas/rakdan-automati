@@ -48,19 +48,27 @@ func TestRuntimeAuthAndPersistence(t *testing.T) {
 		t.Fatalf("expected initial state to be unauthenticated")
 	}
 
-	authURL, err := mgr.StartOAuthFlow("my-client-id", "my-client-secret", "http://raspberrypi.local:8080/callback")
+	authURL, err := mgr.StartOAuthFlow("my-client-id", "", "http://127.0.0.1:8080/callback")
 	if err != nil {
 		t.Fatalf("StartOAuthFlow failed: %v", err)
 	}
-	if !strings.Contains(authURL, "accounts.spotify.com/authorize") || !strings.Contains(authURL, "my-client-id") {
-		t.Errorf("unexpected OAuth URL: %s", authURL)
+	if !strings.Contains(authURL, "accounts.spotify.com/authorize") ||
+		!strings.Contains(authURL, "my-client-id") ||
+		!strings.Contains(authURL, "code_challenge_method=S256") ||
+		!strings.Contains(authURL, "127.0.0.1") {
+		t.Errorf("unexpected PKCE OAuth URL: %s", authURL)
+	}
+
+	// Verify state mismatch is rejected when pasting a tampered callback URL.
+	if err := mgr.CompleteCallbackURL(context.Background(), "http://127.0.0.1:8080/callback?code=abc&state=wrong"); err == nil {
+		t.Errorf("expected error on mismatched OAuth state")
 	}
 
 	if err := mgr.InjectToken(context.Background(), "fake-access-token", "fake-refresh-token", 3600); err != nil {
 		t.Fatalf("InjectToken failed: %v", err)
 	}
 	st := mgr.Status()
-	if !st.Authenticated || st.Method != "token" || !st.HasClientCred {
+	if !st.Authenticated || st.Method != "token" {
 		t.Fatalf("unexpected auth status after token injection: %+v", st)
 	}
 

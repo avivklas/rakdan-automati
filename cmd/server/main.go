@@ -34,6 +34,11 @@ func main() {
 		recordWAV     = flag.String("record-wav", envOrDefault("RAKDAN_RECORD_WAV", "AUTODJ_RECORD_WAV", ""), "Optional path to record live master DJ mix as a .wav file")
 		synthFallback = flag.Bool("synth-fallback", true, "Fallback to procedural electronic synth PCM when librespot/local files are unavailable")
 		autoDemo      = flag.Bool("demo", envBoolOrDefault("RAKDAN_DEMO", "AUTODJ_DEMO", false), "Automatically load and play the built-in Demo Electronic Party Set on startup")
+		enableTLS     = flag.Bool("tls", envBoolOrDefault("RAKDAN_TLS", "AUTODJ_TLS", false), "Enable HTTPS with auto-generated self-signed TLS cert (allows https://<pi-ip>/callback in Spotify)")
+		tlsCert       = flag.String("tls-cert", envOrDefault("RAKDAN_TLS_CERT", "AUTODJ_TLS_CERT", "tls.crt"), "TLS certificate path when -tls is enabled")
+		tlsKey        = flag.String("tls-key", envOrDefault("RAKDAN_TLS_KEY", "AUTODJ_TLS_KEY", "tls.key"), "TLS private key path when -tls is enabled")
+		authUser      = flag.String("auth-user", envOrDefault("RAKDAN_AUTH_USER", "AUTODJ_AUTH_USER", ""), "Optional HTTP Basic Auth username to protect the Web Remote UI")
+		authPass      = flag.String("auth-pass", envOrDefault("RAKDAN_AUTH_PASS", "AUTODJ_AUTH_PASS", ""), "Optional HTTP Basic Auth password to protect the Web Remote UI")
 	)
 	flag.Parse()
 
@@ -112,15 +117,30 @@ func main() {
 		}()
 	}
 
-	// 4. Start embedded HTTP/WebSocket Remote Server.
+	// 4. Start embedded HTTP/HTTPS + WebSocket Remote Server.
 	srv := server.New(controller, spotifyMgr, monitorHub)
+	handler := server.WrapBasicAuth(srv.Handler(), *authUser, *authPass)
+	if *authUser != "" && *authPass != "" {
+		log.Printf("[server] Web Remote Basic Auth enabled for user %q", *authUser)
+	}
+
 	httpServer := &http.Server{
 		Addr:              *addr,
-		Handler:           srv.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
+		if *enableTLS {
+			if err := server.EnsureSelfSignedCert(*tlsCert, *tlsKey); err != nil {
+				log.Fatalf("tls setup error: %v", err)
+			}
+			log.Printf("[server] Rakdan Automati Remote listening on https://localhost%s (cert=%s)", *addr, *tlsCert)
+			if err := httpServer.ListenAndServeTLS(*tlsCert, *tlsKey); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("https server error: %v", err)
+			}
+			return
+		}
 		log.Printf("[server] Rakdan Automati Remote listening on http://localhost%s", *addr)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)

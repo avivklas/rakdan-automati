@@ -10,12 +10,14 @@ set -euo pipefail
 #
 # Options (pass after `-s --`):
 #   --demo            Start automatically in Demo Party Set mode on boot
+#   --tls             Enable built-in HTTPS (auto-generated self-signed TLS cert on :8443)
 #   --version vX.Y.Z  Install a specific release tag instead of latest
 #   --uninstall       Stop, disable, and remove the service & binary
 
 REPO="${RAKDAN_REPO:-avivklas/rakdan-automati}"
 VERSION="${RAKDAN_VERSION:-latest}"
 DEMO_MODE="${RAKDAN_DEMO:-false}"
+TLS_MODE="${RAKDAN_TLS:-false}"
 UNINSTALL="false"
 
 INSTALL_BIN="/usr/local/bin/rakdan-automati"
@@ -34,6 +36,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --demo)
       DEMO_MODE="true"
+      shift
+      ;;
+    --tls)
+      TLS_MODE="true"
       shift
       ;;
     --version)
@@ -163,23 +169,42 @@ else
   warn "aplay (alsa-utils) not found — defaulting RAKDAN_OUTPUT=null. Install alsa-utils for Pi speaker output."
 fi
 
+DEFAULT_ADDR=":8080"
+URL_SCHEME="http"
+URL_PORT="8080"
+if [[ "${TLS_MODE}" == "true" ]]; then
+  DEFAULT_ADDR=":8443"
+  URL_SCHEME="https"
+  URL_PORT="8443"
+fi
+
 if [[ ! -f "${ENV_FILE}" ]]; then
   log "Writing default configuration to ${ENV_FILE}..."
   cat > "${ENV_FILE}" <<EOF
 # Rakdan Automati Configuration
 # Edit and run: sudo systemctl restart ${SERVICE_NAME}
 
-RAKDAN_ADDR=:8080
+RAKDAN_ADDR=${DEFAULT_ADDR}
 RAKDAN_OUTPUT=${DEFAULT_OUTPUT}
 RAKDAN_ALSA_DEVICE=default
 RAKDAN_TOKEN_FILE=${DATA_DIR}/spotify_token.json
 RAKDAN_DEMO=${DEMO_MODE}
 
+# Built-in HTTPS (auto-generates self-signed cert in ${DATA_DIR} for native Spotify https:// callbacks)
+RAKDAN_TLS=${TLS_MODE}
+RAKDAN_TLS_CERT=${DATA_DIR}/tls.crt
+RAKDAN_TLS_KEY=${DATA_DIR}/tls.key
+
+# Optional: Protect the Web Remote UI with a username & password (HTTP Basic Auth)
+# RAKDAN_AUTH_USER=dj
+# RAKDAN_AUTH_PASS=change-me
+
 # Optional: Headless Spotify Connect (librespot) PCM capture
 # RAKDAN_ALSA_LOOPBACK=hw:Loopback,1,0
 # RAKDAN_LIBRESPOT_PIPE=/tmp/librespot.pcm
 EOF
-  chmod 0644 "${ENV_FILE}"
+  chmod 0640 "${ENV_FILE}"
+  chown root:"${SERVICE_USER}" "${ENV_FILE}" || true
 else
   log "Preserving existing configuration at ${ENV_FILE}."
 fi
@@ -219,7 +244,7 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
   [[ -n "${PI_IP}" ]] || PI_IP="$(hostname).local"
   log "Successfully installed ${INSTALLED_VER}!"
   echo ""
-  echo "  Web Remote UI : http://${PI_IP}:8080"
+  echo "  Web Remote UI : ${URL_SCHEME}://${PI_IP}:${URL_PORT}"
   echo "  Config File   : ${ENV_FILE}"
   echo "  View Logs     : sudo journalctl -u ${SERVICE_NAME} -f"
   echo "  Restart       : sudo systemctl restart ${SERVICE_NAME}"

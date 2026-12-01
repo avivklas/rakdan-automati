@@ -18,6 +18,7 @@ import (
 	spotify "github.com/zmb3/spotify/v2"
 	spotifyauth "github.com/zmb3/spotify/v2/auth"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 
 	"rakdan-automati/internal/dj"
 )
@@ -39,8 +40,12 @@ type persistedState struct {
 	Token        *oauth2.Token `json:"token,omitempty"`
 }
 
-// Manager manages runtime Spotify authentication (OAuth2 flow or direct token injection),
-// optional local JSON token persistence, and playlist loading via zmb3/spotify/v2.
+// Manager manages runtime Spotify authentication supporting:
+//   - Client Credentials (Client ID + Secret, zero callback/redirect URI needed; public playlists)
+//   - OAuth2 Authorization Code with PKCE S256 (works with http://127.0.0.1:<port>/callback + paste-back or HTTPS; optional Client Secret)
+//   - Direct OAuth Access / Refresh Token injection
+//
+// Tokens are kept in memory and optionally persisted to a local JSON file (0600).
 type Manager struct {
 	mu           sync.RWMutex
 	tokenFile    string
@@ -48,9 +53,11 @@ type Manager struct {
 	clientSecret string
 	redirectURL  string
 	oauthState   string
+	pkceVerifier string
 	method       string
 	userDisplay  string
 	auth         *spotifyauth.Authenticator
+	oauthCfg     *oauth2.Config
 	token        *oauth2.Token
 	client       *spotify.Client
 }
@@ -71,7 +78,7 @@ func (m *Manager) Status() dj.AuthStatus {
 	defer m.mu.RUnlock()
 
 	st := dj.AuthStatus{
-		Authenticated: m.client != nil && m.token != nil && m.token.AccessToken != "",
+		Authenticated: m.client != nil && (m.method == "client_credentials" || (m.token != nil && m.token.AccessToken != "")),
 		Method:        m.method,
 		UserDisplay:   m.userDisplay,
 		HasClientCred: m.clientID != "" && m.clientSecret != "",
@@ -82,17 +89,57 @@ func (m *Manager) Status() dj.AuthStatus {
 	return st
 }
 
-// StartOAuthFlow configures runtime Client ID/Secret + redirect URL and returns the
-// Spotify authorization URL for the browser to navigate to.
+// AuthenticateClientCredentials authenticates using Spotify's 2-legged OAuth2 Client
+// Credentials flow (no redirect URI, no browser login, no HTTPS required). Ideal for
+// headless Raspberry Pi setups loading public/shareable playlists.
+func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, clientSecret string) error {
+	clientID = strings.TrimSpace(clientID)
+	clientSecret = strings.TrimSpace(clientSecret)
+	if clientID == "" || clientSecret == "" {
+		return errors.New("client_id and client_secret are required")
+	}
+
+	cfg := &clientcredentials.Config{
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		TokenURL:     spotifyauth.TokenURL,
+	}
+
+	tok, err := cfg.Token(ctx)
+	if err != nil {
+		return fmt.Errorf("spotify client credentials auth failed: %w", err)
+	}
+
+	httpClient := cfg.Client(context.Background())
+	client := spotify.New(httpClient, spotify.WithRetry(true))
+
+	m.mu.Lock()
+	m.clientID = clientID
+	m.clientSecret = clientSecret
+	m.token = tok
+	m.client = client
+	m.method = "client_credentials"
+	m.userDisplay = "Public Playlists (App Key)"
+	m.oauthState = ""
+	m.pkceVerifier = ""
+	_ = m.persistLocked()
+	m.mu.Unlock()
+	return nil
+}
+
+// StartOAuthFlow configures runtime OAuth2 Authorization Code + PKCE (S256) flow and returns
+// the Spotify authorization URL. ClientSecret is optional when using PKCE.
+// RedirectURL should be either http://127.0.0.1:<port>/callback (Spotify's permitted loopback
+// HTTP literal) or an https://... URL.
 func (m *Manager) StartOAuthFlow(clientID, clientSecret, redirectURL string) (string, error) {
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
 	redirectURL = strings.TrimSpace(redirectURL)
-	if clientID == "" || clientSecret == "" {
-		return "", errors.New("client_id and client_secret are required")
+	if clientID == "" {
+		return "", errors.New("client_id is required")
 	}
 	if redirectURL == "" {
-		return "", errors.New("redirect_url is required")
+		redirectURL = "http://127.0.0.1:8080/callback"
 	}
 
 	stateBytes := make([]byte, 16)
@@ -100,50 +147,131 @@ func (m *Manager) StartOAuthFlow(clientID, clientSecret, redirectURL string) (st
 		return "", fmt.Errorf("generate oauth state: %w", err)
 	}
 	state := hex.EncodeToString(stateBytes)
+	verifier := oauth2.GenerateVerifier()
 
-	auth := spotifyauth.New(
+	oauthCfg := &oauth2.Config{
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		RedirectURL:  redirectURL,
+		Scopes:       defaultScopes,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:  spotifyauth.AuthURL,
+			TokenURL: spotifyauth.TokenURL,
+		},
+	}
+
+	opts := []spotifyauth.AuthenticatorOption{
 		spotifyauth.WithClientID(clientID),
-		spotifyauth.WithClientSecret(clientSecret),
 		spotifyauth.WithRedirectURL(redirectURL),
 		spotifyauth.WithScopes(defaultScopes...),
-	)
+	}
+	if clientSecret != "" {
+		opts = append(opts, spotifyauth.WithClientSecret(clientSecret))
+	}
+	auth := spotifyauth.New(opts...)
 
 	m.mu.Lock()
 	m.clientID = clientID
 	m.clientSecret = clientSecret
 	m.redirectURL = redirectURL
 	m.oauthState = state
+	m.pkceVerifier = verifier
+	m.oauthCfg = oauthCfg
 	m.auth = auth
 	_ = m.persistLocked()
 	m.mu.Unlock()
 
-	return auth.AuthURL(state), nil
+	authURL := oauthCfg.AuthCodeURL(
+		state,
+		oauth2.S256ChallengeOption(verifier),
+	)
+	return authURL, nil
 }
 
-// HandleCallback completes the Spotify OAuth2 redirect callback and initializes the API client.
+// HandleCallback completes the Spotify OAuth2 redirect callback when the browser reaches /callback directly.
 func (m *Manager) HandleCallback(r *http.Request) error {
-	m.mu.Lock()
-	auth := m.auth
-	expectedState := m.oauthState
-	m.mu.Unlock()
+	if errParam := r.URL.Query().Get("error"); errParam != "" {
+		return fmt.Errorf("spotify authorization denied: %s", errParam)
+	}
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	state := strings.TrimSpace(r.URL.Query().Get("state"))
+	return m.exchangeAuthorizationCode(r.Context(), code, state, true)
+}
 
-	if auth == nil || expectedState == "" {
-		return errors.New("no OAuth flow in progress; submit Client ID & Secret first")
+// CompleteCallbackURL completes an in-progress OAuth2 PKCE flow when the user copies
+// the redirected http://127.0.0.1:<port>/callback?code=...&state=... URL from their
+// browser address bar (or pastes the raw authorization code) into the Web Remote UI.
+func (m *Manager) CompleteCallbackURL(ctx context.Context, pasted string) error {
+	raw := strings.TrimSpace(pasted)
+	if raw == "" {
+		return errors.New("callback URL or authorization code is required")
 	}
 
-	tok, err := auth.Token(r.Context(), expectedState, r)
+	var code, state string
+	var requireState bool
+
+	if strings.Contains(raw, "://") || strings.Contains(raw, "code=") {
+		toParse := raw
+		if !strings.Contains(toParse, "://") {
+			toParse = "http://127.0.0.1/callback?" + strings.TrimPrefix(toParse, "?")
+		}
+		u, err := url.Parse(toParse)
+		if err != nil {
+			return fmt.Errorf("parse callback URL: %w", err)
+		}
+		q := u.Query()
+		if errParam := q.Get("error"); errParam != "" {
+			return fmt.Errorf("spotify authorization denied: %s", errParam)
+		}
+		code = strings.TrimSpace(q.Get("code"))
+		state = strings.TrimSpace(q.Get("state"))
+		requireState = state != ""
+	} else {
+		code = raw
+		requireState = false
+	}
+
+	if code == "" {
+		return errors.New("could not find 'code' parameter in pasted callback URL")
+	}
+	return m.exchangeAuthorizationCode(ctx, code, state, requireState)
+}
+
+func (m *Manager) exchangeAuthorizationCode(ctx context.Context, code, state string, checkState bool) error {
+	m.mu.RLock()
+	oauthCfg := m.oauthCfg
+	expectedState := m.oauthState
+	verifier := m.pkceVerifier
+	m.mu.RUnlock()
+
+	if oauthCfg == nil || expectedState == "" {
+		return errors.New("no OAuth flow in progress; click 'Open Spotify Login' first")
+	}
+	if code == "" {
+		return errors.New("missing authorization code")
+	}
+	if checkState && state != expectedState {
+		return errors.New("OAuth state mismatch; please restart the Spotify login flow")
+	}
+
+	var exchangeOpts []oauth2.AuthCodeOption
+	if verifier != "" {
+		exchangeOpts = append(exchangeOpts, oauth2.VerifierOption(verifier))
+	}
+
+	tok, err := oauthCfg.Exchange(ctx, code, exchangeOpts...)
 	if err != nil {
 		return fmt.Errorf("spotify oauth token exchange: %w", err)
 	}
 
-	httpClient := auth.Client(context.Background(), tok)
+	httpClient := oauthCfg.Client(context.Background(), tok)
 	client := spotify.New(httpClient, spotify.WithRetry(true))
 
-	display := ""
-	if user, err := client.CurrentUser(r.Context()); err == nil && user != nil {
+	display := "Spotify Account"
+	if user, err := client.CurrentUser(ctx); err == nil && user != nil {
 		if user.DisplayName != "" {
 			display = user.DisplayName
-		} else {
+		} else if user.ID != "" {
 			display = user.ID
 		}
 	}
@@ -151,9 +279,10 @@ func (m *Manager) HandleCallback(r *http.Request) error {
 	m.mu.Lock()
 	m.token = tok
 	m.client = client
-	m.method = "oauth"
+	m.method = "oauth_pkce"
 	m.userDisplay = display
 	m.oauthState = ""
+	m.pkceVerifier = ""
 	_ = m.persistLocked()
 	m.mu.Unlock()
 	return nil
@@ -178,8 +307,8 @@ func (m *Manager) InjectToken(ctx context.Context, accessToken, refreshToken str
 
 	m.mu.Lock()
 	var httpClient *http.Client
-	if m.auth != nil {
-		httpClient = m.auth.Client(context.Background(), tok)
+	if m.oauthCfg != nil && refreshToken != "" {
+		httpClient = m.oauthCfg.Client(context.Background(), tok)
 	} else {
 		httpClient = oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(tok))
 	}
@@ -214,6 +343,7 @@ func (m *Manager) Clear() error {
 	m.method = ""
 	m.userDisplay = ""
 	m.oauthState = ""
+	m.pkceVerifier = ""
 	if m.tokenFile != "" {
 		_ = os.Remove(m.tokenFile)
 	}
@@ -362,18 +492,42 @@ func (m *Manager) loadFromDisk() error {
 	m.userDisplay = st.UserDisplay
 	m.token = st.Token
 
-	if m.clientID != "" && m.clientSecret != "" && m.redirectURL != "" {
-		m.auth = spotifyauth.New(
+	if m.clientID != "" && m.redirectURL != "" {
+		m.oauthCfg = &oauth2.Config{
+			ClientID:     m.clientID,
+			ClientSecret: m.clientSecret,
+			RedirectURL:  m.redirectURL,
+			Scopes:       defaultScopes,
+			Endpoint: oauth2.Endpoint{
+				AuthURL:  spotifyauth.AuthURL,
+				TokenURL: spotifyauth.TokenURL,
+			},
+		}
+		opts := []spotifyauth.AuthenticatorOption{
 			spotifyauth.WithClientID(m.clientID),
-			spotifyauth.WithClientSecret(m.clientSecret),
 			spotifyauth.WithRedirectURL(m.redirectURL),
 			spotifyauth.WithScopes(defaultScopes...),
-		)
+		}
+		if m.clientSecret != "" {
+			opts = append(opts, spotifyauth.WithClientSecret(m.clientSecret))
+		}
+		m.auth = spotifyauth.New(opts...)
 	}
+
+	if m.method == "client_credentials" && m.clientID != "" && m.clientSecret != "" {
+		cfg := &clientcredentials.Config{
+			ClientID:     m.clientID,
+			ClientSecret: m.clientSecret,
+			TokenURL:     spotifyauth.TokenURL,
+		}
+		m.client = spotify.New(cfg.Client(context.Background()), spotify.WithRetry(true))
+		return nil
+	}
+
 	if m.token != nil && m.token.AccessToken != "" {
 		var httpClient *http.Client
-		if m.auth != nil {
-			httpClient = m.auth.Client(context.Background(), m.token)
+		if m.oauthCfg != nil && m.token.RefreshToken != "" {
+			httpClient = m.oauthCfg.Client(context.Background(), m.token)
 		} else {
 			httpClient = oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(m.token))
 		}

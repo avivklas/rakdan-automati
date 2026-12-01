@@ -10,10 +10,16 @@
   let authPanelAutoOpened = false;
   let monitorActive = false;
 
-  // Populate Spotify OAuth callback hint based on current Raspberry Pi LAN host.
-  const redirectDisplay = $("redirect-uri-display");
-  if (redirectDisplay) {
-    redirectDisplay.textContent = `${window.location.origin}/callback`;
+  // Pre-fill a Spotify-compliant Redirect URI:
+  // Spotify allows https:// anywhere, and http:// ONLY on explicit loopback literal 127.0.0.1.
+  const redirectInput = $("input-redirect-uri");
+  if (redirectInput) {
+    if (window.location.protocol === "https:") {
+      redirectInput.value = `${window.location.origin}/callback`;
+    } else {
+      const port = window.location.port || "8080";
+      redirectInput.value = `http://127.0.0.1:${port}/callback`;
+    }
   }
 
   function formatTime(ns) {
@@ -354,35 +360,92 @@
     $("auth-panel").classList.add("hidden");
   });
 
-  // Auth tabs
+  // Auth tabs: Quick Connect (client_credentials) | Full Account (OAuth PKCE) | Inject Token
   const switchAuthTab = (mode) => {
+    const isCC = mode === "cc";
     const isOAuth = mode === "oauth";
+    const isToken = mode === "token";
+
+    $("tab-cc").classList.toggle("active", isCC);
+    $("tab-cc").setAttribute("aria-selected", String(isCC));
     $("tab-oauth").classList.toggle("active", isOAuth);
     $("tab-oauth").setAttribute("aria-selected", String(isOAuth));
-    $("tab-token").classList.toggle("active", !isOAuth);
-    $("tab-token").setAttribute("aria-selected", String(!isOAuth));
-    $("form-oauth").classList.toggle("hidden", !isOAuth);
-    $("form-token").classList.toggle("hidden", isOAuth);
+    $("tab-token").classList.toggle("active", isToken);
+    $("tab-token").setAttribute("aria-selected", String(isToken));
+
+    $("form-cc").classList.toggle("hidden", !isCC);
+    $("form-oauth-wrap").classList.toggle("hidden", !isOAuth);
+    $("form-token").classList.toggle("hidden", !isToken);
     setFeedback($("auth-feedback"), "", "");
   };
+  $("tab-cc").addEventListener("click", () => switchAuthTab("cc"));
   $("tab-oauth").addEventListener("click", () => switchAuthTab("oauth"));
   $("tab-token").addEventListener("click", () => switchAuthTab("token"));
+
+  $("form-cc").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = $("auth-feedback");
+    setFeedback(fb, "Connecting to Spotify (Client Credentials)...", "");
+    try {
+      await postJSON("/api/auth/spotify", {
+        mode: "client_credentials",
+        client_id: $("input-cc-client-id").value.trim(),
+        client_secret: $("input-cc-client-secret").value.trim(),
+      });
+      $("input-cc-client-secret").value = "";
+      setFeedback(fb, "Connected! You can now load any public Spotify playlist.", "ok");
+    } catch (err) {
+      setFeedback(fb, err.message, "error");
+    }
+  });
 
   $("form-oauth").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fb = $("auth-feedback");
-    setFeedback(fb, "Generating Spotify OAuth URL...", "");
+    const redirectUri = $("input-redirect-uri").value.trim();
+    setFeedback(fb, "Generating Spotify PKCE login URL...", "");
     try {
       const data = await postJSON("/api/auth/spotify", {
         mode: "oauth",
         client_id: $("input-client-id").value.trim(),
         client_secret: $("input-client-secret").value.trim(),
-        redirect_url: `${window.location.origin}/callback`,
+        redirect_url: redirectUri,
       });
       if (data.auth_url) {
-        setFeedback(fb, "Redirecting to Spotify login...", "ok");
-        window.location.href = data.auth_url;
+        const directSameOrigin = redirectUri.startsWith(window.location.origin);
+        if (directSameOrigin) {
+          setFeedback(fb, "Redirecting to Spotify login...", "ok");
+          window.location.href = data.auth_url;
+        } else {
+          window.open(data.auth_url, "_blank", "noopener");
+          setFeedback(
+            fb,
+            "Spotify login opened in a new tab. After approving, copy the 127.0.0.1 callback URL from that tab's address bar and paste it into Step 2 below.",
+            "ok"
+          );
+        }
       }
+    } catch (err) {
+      setFeedback(fb, err.message, "error");
+    }
+  });
+
+  $("form-callback").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = $("auth-feedback");
+    const pasted = $("input-callback-url").value.trim();
+    if (!pasted) {
+      setFeedback(fb, "Paste the redirected callback URL (or code) from Spotify first.", "error");
+      return;
+    }
+    setFeedback(fb, "Exchanging authorization code with Spotify...", "");
+    try {
+      await postJSON("/api/auth/spotify", {
+        mode: "callback",
+        callback_url: pasted,
+      });
+      $("input-callback-url").value = "";
+      setFeedback(fb, "Spotify account connected via OAuth PKCE!", "ok");
     } catch (err) {
       setFeedback(fb, err.message, "error");
     }

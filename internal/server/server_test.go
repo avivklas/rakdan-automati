@@ -137,16 +137,62 @@ func TestServerEndToEndTelemetryAndControls(t *testing.T) {
 		t.Fatalf("POST /api/mode returned %d", modeRes.StatusCode)
 	}
 
-	// 6. Verify runtime Spotify OAuth endpoint returns auth_url
+	// 6. Verify runtime Spotify OAuth endpoint defaults to Spotify-compliant 127.0.0.1 + PKCE S256
 	authRes := post("/api/auth/spotify", map[string]string{
-		"mode":          "oauth",
-		"client_id":     "test-client-id",
-		"client_secret": "test-client-secret",
+		"mode":      "oauth",
+		"client_id": "test-client-id",
 	})
-	var authBody map[string]string
+	var authBody map[string]any
 	_ = json.NewDecoder(authRes.Body).Decode(&authBody)
 	authRes.Body.Close()
-	if authRes.StatusCode != http.StatusOK || !strings.Contains(authBody["auth_url"], "accounts.spotify.com") {
+	authURL, _ := authBody["auth_url"].(string)
+	redirectURL, _ := authBody["redirect_url"].(string)
+	if authRes.StatusCode != http.StatusOK ||
+		!strings.Contains(authURL, "accounts.spotify.com") ||
+		!strings.Contains(authURL, "code_challenge_method=S256") ||
+		!strings.HasPrefix(redirectURL, "http://127.0.0.1:") {
 		t.Fatalf("unexpected /api/auth/spotify response: status=%d body=%+v", authRes.StatusCode, authBody)
+	}
+}
+
+func TestTLSAndBasicAuth(t *testing.T) {
+	dir := t.TempDir()
+	certPath := dir + "/tls.crt"
+	keyPath := dir + "/tls.key"
+	if err := EnsureSelfSignedCert(certPath, keyPath); err != nil {
+		t.Fatalf("EnsureSelfSignedCert failed: %v", err)
+	}
+	// Idempotent second call should succeed without regenerating.
+	if err := EnsureSelfSignedCert(certPath, keyPath); err != nil {
+		t.Fatalf("EnsureSelfSignedCert second call failed: %v", err)
+	}
+
+	protected := WrapBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), "dj", "supersecret")
+
+	// Missing credentials -> 401
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without Basic Auth, got %d", rec.Code)
+	}
+
+	// Wrong password -> 401
+	reqBad := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqBad.SetBasicAuth("dj", "wrong")
+	recBad := httptest.NewRecorder()
+	protected.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong password, got %d", recBad.Code)
+	}
+
+	// Valid username + password -> 200
+	reqOK := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqOK.SetBasicAuth("dj", "supersecret")
+	recOK := httptest.NewRecorder()
+	protected.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid credentials, got %d", recOK.Code)
 	}
 }

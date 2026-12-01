@@ -70,11 +70,30 @@ Once installed, open `http://<raspberry-pi-ip>:8080` from any phone or laptop on
 - `web/` — Vanilla HTML5/CSS/JS tactile DJ remote embedded via `//go:embed`.
 - `install.sh` & `deploy/` — 1-click Raspberry Pi installer, `systemd` unit, and `asound.conf` ALSA loopback guide.
 
-## Connect Spotify at Runtime
+## Connect Spotify at Runtime (Works Without Plain HTTP Callbacks)
 
-Open the Web Remote and click **Spotify Setup**:
-- **OAuth Login**: Paste your Spotify Client ID & Client Secret, register `http://<raspberry-pi-ip>:8080/callback` in the Spotify Developer Dashboard, and authorize directly from the browser.
-- **Direct Token Injection**: Or paste an OAuth Access Token (+ optional Refresh Token) directly.
+Spotify blocks plain `http://` LAN callback URLs (`http://<pi-ip>:8080/callback`) and does not support direct username/password login against the Spotify Web API. Rakdan Automati supports **4 working methods** out of the box—open **Spotify Setup** in the Web Remote:
+
+1. **Quick Connect — Public Playlists (Zero Callback Needed, Recommended)**:
+   - Uses OAuth2 **Client Credentials** (`Client ID` + `Client Secret` only).
+   - No Redirect URI, no HTTPS, and no browser redirect required—works immediately for any public/shareable Spotify playlist.
+2. **Full Account — OAuth2 PKCE (`http://127.0.0.1:8080/callback` + Paste-Back)**:
+   - Register `http://127.0.0.1:8080/callback` in your Spotify Developer Dashboard (Spotify explicitly permits HTTP on the `127.0.0.1` loopback literal).
+   - Client Secret is optional with PKCE `S256`. Click **Open Spotify Login**, approve in the new tab, then copy the `http://127.0.0.1:8080/callback?code=...` URL from your browser's address bar and paste it into Step 2 in the Web Remote.
+3. **Built-in HTTPS (`--tls` / `RAKDAN_TLS=true`)**:
+   - Install with `curl -fsSL https://raw.githubusercontent.com/avivklas/rakdan-automati/main/install.sh | sudo bash -s -- --tls` (or set `RAKDAN_TLS=true` in `/etc/rakdan-automati/rakdan-automati.env`).
+   - Auto-generates a self-signed ECDSA TLS certificate for your Pi's LAN IP so you can register `https://<pi-ip>:8443/callback` directly in Spotify.
+4. **Direct Token Injection**:
+   - Paste an existing OAuth Access Token (+ optional Refresh Token) directly.
+
+### Optional Web Remote Username & Password
+
+To lock the Web Remote UI behind HTTP Basic Auth on a shared Wi-Fi network, uncomment these lines in `/etc/rakdan-automati/rakdan-automati.env` and restart the service:
+
+```bash
+RAKDAN_AUTH_USER=dj
+RAKDAN_AUTH_PASS=your-password
+```
 
 ## Local Development & Building
 

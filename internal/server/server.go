@@ -101,10 +101,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 type spotifyAuthRequest struct {
-	Mode         string `json:"mode"` // "oauth" or "token" (auto-detected if omitted)
+	Mode         string `json:"mode"` // "client_credentials", "oauth", "callback", or "token"
 	ClientID     string `json:"client_id"`
 	ClientSecret string `json:"client_secret"`
 	RedirectURL  string `json:"redirect_url"`
+	CallbackURL  string `json:"callback_url"`
+	Code         string `json:"code"`
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
 	ExpiresIn    int    `json:"expires_in"`
@@ -123,16 +125,43 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
-		if req.AccessToken != "" {
+		switch {
+		case req.CallbackURL != "" || req.Code != "":
+			mode = "callback"
+		case req.AccessToken != "":
 			mode = "token"
-		} else {
+		default:
 			mode = "oauth"
 		}
 	}
 
 	switch mode {
+	case "client_credentials":
+		if err := s.spotify.AuthenticateClientCredentials(r.Context(), req.ClientID, req.ClientSecret); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "authenticated",
+			"auth":   s.spotify.Status(),
+		})
+
 	case "token":
 		if err := s.spotify.InjectToken(r.Context(), req.AccessToken, req.RefreshToken, req.ExpiresIn); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "authenticated",
+			"auth":   s.spotify.Status(),
+		})
+
+	case "callback":
+		pasted := strings.TrimSpace(req.CallbackURL)
+		if pasted == "" {
+			pasted = strings.TrimSpace(req.Code)
+		}
+		if err := s.spotify.CompleteCallbackURL(r.Context(), pasted); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -144,11 +173,17 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 	case "oauth":
 		redirectURL := strings.TrimSpace(req.RedirectURL)
 		if redirectURL == "" {
-			scheme := "http"
 			if r.TLS != nil {
-				scheme = "https"
+				redirectURL = fmt.Sprintf("https://%s/callback", r.Host)
+			} else {
+				// Spotify's 2025+ policy prohibits plain http:// on LAN IPs and "localhost";
+				// explicit loopback IP literal http://127.0.0.1:<port>/callback is officially allowed.
+				port := "8080"
+				if idx := strings.LastIndex(r.Host, ":"); idx != -1 && idx+1 < len(r.Host) {
+					port = r.Host[idx+1:]
+				}
+				redirectURL = fmt.Sprintf("http://127.0.0.1:%s/callback", port)
 			}
-			redirectURL = fmt.Sprintf("%s://%s/callback", scheme, r.Host)
 		}
 		authURL, err := s.spotify.StartOAuthFlow(req.ClientID, req.ClientSecret, redirectURL)
 		if err != nil {
@@ -158,10 +193,11 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"auth_url":     authURL,
 			"redirect_url": redirectURL,
+			"uses_pkce":    true,
 		})
 
 	default:
-		writeError(w, http.StatusBadRequest, "mode must be 'oauth' or 'token'")
+		writeError(w, http.StatusBadRequest, "mode must be 'client_credentials', 'oauth', 'callback', or 'token'")
 	}
 }
 
