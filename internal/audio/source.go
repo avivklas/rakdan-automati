@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"autonomous-dj/internal/dj"
+	"rakdan-automati/internal/dj"
 )
 
 // TrackSource fetches raw stereo PCM audio for a queued track so the AnalysisWorker

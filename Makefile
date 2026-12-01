@@ -1,4 +1,4 @@
-BINARY  := autonomous-dj
+BINARY  := rakdan-automati
 CMD     := ./cmd/server
 VERSION ?= v0.1.0
 LDFLAGS := -s -w -X main.version=$(VERSION)

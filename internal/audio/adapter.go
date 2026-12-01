@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"autonomous-dj/internal/dj"
+	"rakdan-automati/internal/dj"
 )
 
 // MixerAdapter adapts *AudioMixer to satisfy dj.MixerEngine cleanly without circular imports.

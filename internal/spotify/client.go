@@ -19,7 +19,7 @@ import (
 	spotifyauth "github.com/zmb3/spotify/v2/auth"
 	"golang.org/x/oauth2"
 
-	"autonomous-dj/internal/dj"
+	"rakdan-automati/internal/dj"
 )
 
 var defaultScopes = []string{

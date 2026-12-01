@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Autonomous Party DJ System — 1-Click Raspberry Pi / Linux Installer
+# Rakdan Automati (Autonomous Party DJ System) — 1-Click Raspberry Pi / Linux Installer
 # Downloads the matching prebuilt binary from the latest GitHub Release,
 # verifies its SHA-256 checksum, and installs it as a systemd service.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/avivklas/autonomous-dj/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/avivklas/rakdan-automati/main/install.sh | sudo bash
 #
 # Options (pass after `-s --`):
 #   --demo            Start automatically in Demo Party Set mode on boot
 #   --version vX.Y.Z  Install a specific release tag instead of latest
 #   --uninstall       Stop, disable, and remove the service & binary
 
-REPO="${AUTODJ_REPO:-avivklas/autonomous-dj}"
-VERSION="${AUTODJ_VERSION:-latest}"
-DEMO_MODE="${AUTODJ_DEMO:-false}"
+REPO="${RAKDAN_REPO:-avivklas/rakdan-automati}"
+VERSION="${RAKDAN_VERSION:-latest}"
+DEMO_MODE="${RAKDAN_DEMO:-false}"
 UNINSTALL="false"
 
-INSTALL_BIN="/usr/local/bin/autonomous-dj"
-SERVICE_NAME="autonomous-dj"
+INSTALL_BIN="/usr/local/bin/rakdan-automati"
+SERVICE_NAME="rakdan-automati"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
-CONFIG_DIR="/etc/autonomous-dj"
-ENV_FILE="${CONFIG_DIR}/autonomous-dj.env"
-DATA_DIR="/var/lib/autonomous-dj"
-SERVICE_USER="autodj"
+CONFIG_DIR="/etc/rakdan-automati"
+ENV_FILE="${CONFIG_DIR}/rakdan-automati.env"
+DATA_DIR="/var/lib/rakdan-automati"
+SERVICE_USER="rakdan"
 
-log()  { printf "\033[1;36m[autodj]\033[0m %s\n" "$*"; }
-warn() { printf "\033[1;33m[autodj]\033[0m %s\n" "$*" >&2; }
-err()  { printf "\033[1;31m[autodj]\033[0m ERROR: %s\n" "$*" >&2; exit 1; }
+log()  { printf "\033[1;36m[rakdan-automati]\033[0m %s\n" "$*"; }
+warn() { printf "\033[1;33m[rakdan-automati]\033[0m %s\n" "$*" >&2; }
+err()  { printf "\033[1;31m[rakdan-automati]\033[0m ERROR: %s\n" "$*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -88,16 +88,16 @@ detect_artifact() {
   arch="$(uname -m)"
   case "$arch" in
     aarch64|arm64)
-      echo "autonomous-dj-linux-arm64"
+      echo "rakdan-automati-linux-arm64"
       ;;
     armv7l|armv7*)
-      echo "autonomous-dj-linux-armv7"
+      echo "rakdan-automati-linux-armv7"
       ;;
     armv6l|armv6*)
-      echo "autonomous-dj-linux-armv6"
+      echo "rakdan-automati-linux-armv6"
       ;;
     x86_64|amd64)
-      echo "autonomous-dj-linux-amd64"
+      echo "rakdan-automati-linux-amd64"
       ;;
     *)
       err "Unsupported CPU architecture: ${arch}"
@@ -160,24 +160,24 @@ DEFAULT_OUTPUT="null"
 if command -v aplay >/dev/null 2>&1; then
   DEFAULT_OUTPUT="alsa"
 else
-  warn "aplay (alsa-utils) not found — defaulting AUTODJ_OUTPUT=null. Install alsa-utils for Pi speaker output."
+  warn "aplay (alsa-utils) not found — defaulting RAKDAN_OUTPUT=null. Install alsa-utils for Pi speaker output."
 fi
 
 if [[ ! -f "${ENV_FILE}" ]]; then
   log "Writing default configuration to ${ENV_FILE}..."
   cat > "${ENV_FILE}" <<EOF
-# Autonomous Party DJ System Configuration
+# Rakdan Automati Configuration
 # Edit and run: sudo systemctl restart ${SERVICE_NAME}
 
-AUTODJ_ADDR=:8080
-AUTODJ_OUTPUT=${DEFAULT_OUTPUT}
-AUTODJ_ALSA_DEVICE=default
-AUTODJ_TOKEN_FILE=${DATA_DIR}/spotify_token.json
-AUTODJ_DEMO=${DEMO_MODE}
+RAKDAN_ADDR=:8080
+RAKDAN_OUTPUT=${DEFAULT_OUTPUT}
+RAKDAN_ALSA_DEVICE=default
+RAKDAN_TOKEN_FILE=${DATA_DIR}/spotify_token.json
+RAKDAN_DEMO=${DEMO_MODE}
 
 # Optional: Headless Spotify Connect (librespot) PCM capture
-# AUTODJ_ALSA_LOOPBACK=hw:Loopback,1,0
-# AUTODJ_LIBRESPOT_PIPE=/tmp/librespot.pcm
+# RAKDAN_ALSA_LOOPBACK=hw:Loopback,1,0
+# RAKDAN_LIBRESPOT_PIPE=/tmp/librespot.pcm
 EOF
   chmod 0644 "${ENV_FILE}"
 else
@@ -187,7 +187,7 @@ fi
 log "Installing systemd service at ${SERVICE_FILE}..."
 cat > "${SERVICE_FILE}" <<EOF
 [Unit]
-Description=Autonomous Party DJ System (Go DSP Engine + Embedded Web Remote)
+Description=Rakdan Automati — Autonomous Party DJ System
 After=network-online.target sound.target
 Wants=network-online.target
 

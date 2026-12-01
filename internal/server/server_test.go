@@ -13,9 +13,9 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"autonomous-dj/internal/audio"
-	"autonomous-dj/internal/dj"
-	spotifyclient "autonomous-dj/internal/spotify"
+	"rakdan-automati/internal/audio"
+	"rakdan-automati/internal/dj"
+	spotifyclient "rakdan-automati/internal/spotify"
 )
 
 func TestServerEndToEndTelemetryAndControls(t *testing.T) {
@@ -51,7 +51,7 @@ func TestServerEndToEndTelemetryAndControls(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "AUTODJ") {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "RAKDAN AUTOMATI") {
 		t.Fatalf("unexpected GET / response: status=%d", resp.StatusCode)
 	}
 

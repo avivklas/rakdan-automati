@@ -13,32 +13,32 @@ import (
 	"syscall"
 	"time"
 
-	"autonomous-dj/internal/audio"
-	"autonomous-dj/internal/dj"
-	"autonomous-dj/internal/server"
-	spotifyclient "autonomous-dj/internal/spotify"
+	"rakdan-automati/internal/audio"
+	"rakdan-automati/internal/dj"
+	"rakdan-automati/internal/server"
+	spotifyclient "rakdan-automati/internal/spotify"
 )
 
 var version = "dev"
 
 func main() {
 	var (
-		showVersion      = flag.Bool("version", false, "Print version and exit")
-		addr             = flag.String("addr", envOrDefault("AUTODJ_ADDR", ":8080"), "HTTP listen address (e.g. :8080)")
-		outputMode       = flag.String("output", envOrDefault("AUTODJ_OUTPUT", "null"), "Audio output backend: 'alsa' (Raspberry Pi speakers) or 'null' (headless/browser monitor)")
-		alsaDevice       = flag.String("alsa-device", envOrDefault("AUTODJ_ALSA_DEVICE", "default"), "ALSA output device when -output=alsa")
-		librespotPipe    = flag.String("librespot-pipe", envOrDefault("AUTODJ_LIBRESPOT_PIPE", ""), "Path to librespot raw PCM FIFO pipe (librespot --backend pipe)")
-		alsaLoopback     = flag.String("alsa-loopback", envOrDefault("AUTODJ_ALSA_LOOPBACK", ""), "ALSA loopback capture device (e.g. hw:Loopback,1,0)")
-		localAudioDir    = flag.String("local-dir", envOrDefault("AUTODJ_LOCAL_DIR", ""), "Optional local folder containing .wav/.mp3/.flac tracks")
-		tokenFile        = flag.String("token-file", envOrDefault("AUTODJ_TOKEN_FILE", ".spotify_token.json"), "Optional JSON path for persisting runtime Spotify tokens (empty disables disk write)")
-		recordWAV        = flag.String("record-wav", envOrDefault("AUTODJ_RECORD_WAV", ""), "Optional path to record live master DJ mix as a .wav file")
-		synthFallback    = flag.Bool("synth-fallback", true, "Fallback to procedural electronic synth PCM when librespot/local files are unavailable")
-		autoDemo         = flag.Bool("demo", envBoolOrDefault("AUTODJ_DEMO", false), "Automatically load and play the built-in Demo Electronic Party Set on startup")
+		showVersion   = flag.Bool("version", false, "Print version and exit")
+		addr          = flag.String("addr", envOrDefault("RAKDAN_ADDR", "AUTODJ_ADDR", ":8080"), "HTTP listen address (e.g. :8080)")
+		outputMode    = flag.String("output", envOrDefault("RAKDAN_OUTPUT", "AUTODJ_OUTPUT", "null"), "Audio output backend: 'alsa' (Raspberry Pi speakers) or 'null' (headless/browser monitor)")
+		alsaDevice    = flag.String("alsa-device", envOrDefault("RAKDAN_ALSA_DEVICE", "AUTODJ_ALSA_DEVICE", "default"), "ALSA output device when -output=alsa")
+		librespotPipe = flag.String("librespot-pipe", envOrDefault("RAKDAN_LIBRESPOT_PIPE", "AUTODJ_LIBRESPOT_PIPE", ""), "Path to librespot raw PCM FIFO pipe (librespot --backend pipe)")
+		alsaLoopback  = flag.String("alsa-loopback", envOrDefault("RAKDAN_ALSA_LOOPBACK", "AUTODJ_ALSA_LOOPBACK", ""), "ALSA loopback capture device (e.g. hw:Loopback,1,0)")
+		localAudioDir = flag.String("local-dir", envOrDefault("RAKDAN_LOCAL_DIR", "AUTODJ_LOCAL_DIR", ""), "Optional local folder containing .wav/.mp3/.flac tracks")
+		tokenFile     = flag.String("token-file", envOrDefault("RAKDAN_TOKEN_FILE", "AUTODJ_TOKEN_FILE", ".spotify_token.json"), "Optional JSON path for persisting runtime Spotify tokens (empty disables disk write)")
+		recordWAV     = flag.String("record-wav", envOrDefault("RAKDAN_RECORD_WAV", "AUTODJ_RECORD_WAV", ""), "Optional path to record live master DJ mix as a .wav file")
+		synthFallback = flag.Bool("synth-fallback", true, "Fallback to procedural electronic synth PCM when librespot/local files are unavailable")
+		autoDemo      = flag.Bool("demo", envBoolOrDefault("RAKDAN_DEMO", "AUTODJ_DEMO", false), "Automatically load and play the built-in Demo Electronic Party Set on startup")
 	)
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("autonomous-dj %s\n", version)
+		fmt.Printf("rakdan-automati %s\n", version)
 		return
 	}
 
@@ -121,7 +121,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[server] Autonomous Party DJ Remote listening on http://localhost%s", *addr)
+		log.Printf("[server] Rakdan Automati Remote listening on http://localhost%s", *addr)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
@@ -134,15 +134,22 @@ func main() {
 	_ = httpServer.Shutdown(shutdownCtx)
 }
 
-func envOrDefault(key, fallback string) string {
+func envOrDefault(key, legacyKey, fallback string) string {
 	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	if v := os.Getenv(legacyKey); v != "" {
 		return v
 	}
 	return fallback
 }
 
-func envBoolOrDefault(key string, fallback bool) bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+func envBoolOrDefault(key, legacyKey string, fallback bool) bool {
+	raw := os.Getenv(key)
+	if raw == "" {
+		raw = os.Getenv(legacyKey)
+	}
+	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
 	case "1", "true", "yes", "on":
 		return true

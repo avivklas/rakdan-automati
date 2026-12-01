@@ -6,7 +6,7 @@ import (
 	"sort"
 	"time"
 
-	"autonomous-dj/internal/dj"
+	"rakdan-automati/internal/dj"
 )
 
 const (

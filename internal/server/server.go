@@ -14,10 +14,10 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"autonomous-dj/internal/audio"
-	"autonomous-dj/internal/dj"
-	spotifyclient "autonomous-dj/internal/spotify"
-	"autonomous-dj/web"
+	"rakdan-automati/internal/audio"
+	"rakdan-automati/internal/dj"
+	spotifyclient "rakdan-automati/internal/spotify"
+	"rakdan-automati/web"
 )
 
 // Server hosts the embedded Web Remote UI, REST control APIs, Spotify OAuth callback,

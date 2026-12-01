@@ -1,0 +1,19 @@
+[Unit]
+Description=Rakdan Automati — Autonomous Party DJ System
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rakdan
+Group=rakdan
+SupplementaryGroups=audio
+WorkingDirectory=/var/lib/rakdan-automati
+EnvironmentFile=-/etc/rakdan-automati/rakdan-automati.env
+ExecStart=/usr/local/bin/rakdan-automati
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -3,7 +3,7 @@ package audio
 import (
 	"math"
 
-	"autonomous-dj/internal/dj"
+	"rakdan-automati/internal/dj"
 )
 
 // biquad implements a Direct Form II Transposed 2nd-order IIR filter for one channel.

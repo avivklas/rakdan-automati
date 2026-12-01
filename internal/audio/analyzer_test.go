@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"autonomous-dj/internal/dj"
+	"rakdan-automati/internal/dj"
 )
 
 func TestAnalyzerBPMAndCuePoints(t *testing.T) {

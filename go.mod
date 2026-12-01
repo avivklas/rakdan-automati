@@ -1,4 +1,4 @@
-module autonomous-dj
+module rakdan-automati
 
 go 1.26.0
 

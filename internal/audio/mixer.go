@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"autonomous-dj/internal/dj"
+	"rakdan-automati/internal/dj"
 )
 
 const mixerBlockFrames = 512
