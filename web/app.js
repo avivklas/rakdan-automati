@@ -1,0 +1,508 @@
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  let currentMode = "sequential";
+  let lastSnapshot = null;
+  let ws = null;
+  let wsReconnectTimer = null;
+  let authPanelAutoOpened = false;
+  let monitorActive = false;
+
+  // Populate Spotify OAuth callback hint based on current Raspberry Pi LAN host.
+  const redirectDisplay = $("redirect-uri-display");
+  if (redirectDisplay) {
+    redirectDisplay.textContent = `${window.location.origin}/callback`;
+  }
+
+  function formatTime(ns) {
+    if (!ns || ns < 0) return "0:00";
+    const totalSec = Math.floor(ns / 1e9);
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  async function postJSON(url, payload) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: payload ? JSON.stringify(payload) : "{}",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  function setFeedback(el, msg, kind) {
+    el.textContent = msg || "";
+    el.className = "feedback-line" + (kind ? ` ${kind}` : "");
+  }
+
+  // --- WebSocket Live Telemetry ---
+  function setWSState(state, label) {
+    const el = $("ws-status");
+    el.className = `ws-indicator ${state}`;
+    el.querySelector(".ws-text").textContent = label;
+  }
+
+  function connectTelemetry() {
+    if (ws) {
+      try { ws.close(); } catch (_) {}
+    }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${window.location.host}/ws/telemetry`;
+    setWSState("", "CONNECTING");
+
+    ws = new WebSocket(url);
+    ws.onopen = () => {
+      setWSState("connected", "LIVE");
+    };
+    ws.onmessage = (evt) => {
+      try {
+        const snap = JSON.parse(evt.data);
+        lastSnapshot = snap;
+        renderTelemetry(snap);
+      } catch (err) {
+        console.error("Telemetry parse error:", err);
+      }
+    };
+    ws.onclose = () => {
+      setWSState("disconnected", "RECONNECTING");
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = setTimeout(connectTelemetry, 1500);
+    };
+    ws.onerror = () => {
+      ws.close();
+    };
+  }
+
+  // --- Waveform & Structural Energy Curve Renderer ---
+  function drawEnergyCanvas(canvas, deck, plan, accentHex) {
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = canvas.clientWidth || 500;
+    const cssH = canvas.clientHeight || 92;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    // Baseline
+    ctx.fillStyle = "rgba(255,255,255,0.05)";
+    ctx.fillRect(0, cssH - 1, cssW, 1);
+
+    const track = deck && deck.track;
+    if (!track || !track.energy_curve || track.energy_curve.length === 0) {
+      ctx.fillStyle = "rgba(152,162,179,0.45)";
+      ctx.font = "11px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(deck && deck.analyzing ? "ANALYZING FFT BPM & RMS ENERGY..." : "AWAITING AUDIO BUFFER", cssW / 2, cssH / 2 + 4);
+      ctx.restore();
+      return;
+    }
+
+    const curve = track.energy_curve;
+    const durNs = deck.duration || track.duration || (curve.length * 1e9);
+    const playFrac = durNs > 0 ? Math.min(1, Math.max(0, deck.position / durNs)) : 0;
+
+    // 70% High-Energy Threshold Reference Line
+    const threshY = cssH - 0.7 * (cssH - 16) - 6;
+    ctx.strokeStyle = "rgba(255,255,255,0.08)";
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, threshY);
+    ctx.lineTo(cssW, threshY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Draw bars colored by structural energy zone
+    const n = curve.length;
+    const gap = Math.max(1, Math.min(2, cssW / n * 0.2));
+    const barW = Math.max(2, cssW / n - gap);
+
+    for (let i = 0; i < n; i++) {
+      const val = Math.min(1, Math.max(0.05, curve[i]));
+      const x = (i / n) * cssW;
+      const h = val * (cssH - 16);
+      const y = cssH - h - 4;
+      const barFrac = (i + 0.5) / n;
+
+      if (val >= 0.7) {
+        ctx.fillStyle = accentHex;
+      } else if (val >= 0.4) {
+        ctx.fillStyle = "rgba(196, 206, 222, 0.42)";
+      } else {
+        ctx.fillStyle = "rgba(116, 128, 148, 0.28)";
+      }
+      if (barFrac < playFrac) {
+        ctx.globalAlpha = 0.42;
+      } else {
+        ctx.globalAlpha = 0.95;
+      }
+      ctx.fillRect(x, y, barW, h);
+    }
+    ctx.globalAlpha = 1;
+
+    // Marker Helper
+    const drawMarker = (timeNs, label, color) => {
+      if (!timeNs || durNs <= 0) return;
+      const mx = Math.min(cssW - 2, Math.max(2, (timeNs / durNs) * cssW));
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(mx, 0);
+      ctx.lineTo(mx, cssH);
+      ctx.stroke();
+
+      ctx.fillStyle = color;
+      ctx.font = "600 9px monospace";
+      ctx.textAlign = mx > cssW - 44 ? "right" : "left";
+      ctx.fillText(label, mx > cssW - 44 ? mx - 3 : mx + 3, 10);
+    };
+
+    drawMarker(track.optimal_cue_in, "CUE IN", "#38b272");
+    drawMarker(track.optimal_cue_out, "CUE OUT", "#dc5c57");
+    if (plan && plan.outgoing_track_id === track.id && plan.trigger_time > 0) {
+      drawMarker(plan.trigger_time, "MIX", "#e2a93b");
+    }
+
+    // Live Playhead
+    const px = playFrac * cssW;
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, cssH);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function renderDeck(prefix, deck, isActive, plan, accentHex) {
+    const card = $(`deck-${prefix}-card`);
+    card.classList.toggle("is-live", Boolean(deck.playing));
+
+    const roleEl = $(`deck-${prefix}-role`);
+    if (deck.analyzing) {
+      roleEl.textContent = "ANALYZING";
+    } else if (deck.playing && isActive) {
+      roleEl.textContent = "ON AIR";
+    } else if (deck.playing) {
+      roleEl.textContent = "MIXING IN";
+    } else if (deck.track) {
+      roleEl.textContent = "CUED";
+    } else {
+      roleEl.textContent = "STANDBY";
+    }
+
+    const beatEl = $(`deck-${prefix}-beat`);
+    beatEl.classList.toggle("pulse", Boolean(deck.playing && deck.beat_phase < 0.22));
+
+    const track = deck.track;
+    $(`deck-${prefix}-title`).textContent = track ? track.title : "No Track Loaded";
+    $(`deck-${prefix}-artist`).textContent = track
+      ? track.artist
+      : prefix === "a" ? "Load a playlist or Demo Party Set" : "Standby deck pre-fetches next track";
+    $(`deck-${prefix}-key`).textContent = track && track.key ? track.key : "--";
+    $(`deck-${prefix}-bpm`).textContent = deck.effective_bpm > 0 ? deck.effective_bpm.toFixed(1) : "---.-";
+
+    const pitchPct = ((deck.tempo_ratio || 1) - 1) * 100;
+    const sign = pitchPct > 0.05 ? "+" : "";
+    $(`deck-${prefix}-pitch`).textContent = `${sign}${pitchPct.toFixed(1)}%`;
+
+    $(`deck-${prefix}-pos`).textContent = formatTime(deck.position);
+    $(`deck-${prefix}-dur`).textContent = formatTime(deck.duration);
+    $(`deck-${prefix}-cues`).textContent = track
+      ? `CUE IN ${formatTime(track.optimal_cue_in)} · OUT ${formatTime(track.optimal_cue_out)}`
+      : "CUE IN -- · OUT --";
+
+    // 3-Band EQ Bars
+    const eq = deck.eq || { low: 1, mid: 1, high: 1 };
+    $(`deck-${prefix}-eq-low`).style.width = `${Math.min(100, Math.round(eq.low * 100))}%`;
+    $(`deck-${prefix}-eq-mid`).style.width = `${Math.min(100, Math.round(eq.mid * 100))}%`;
+    $(`deck-${prefix}-eq-high`).style.width = `${Math.min(100, Math.round(eq.high * 100))}%`;
+
+    // Live Deck VU
+    const vuPct = Math.min(100, Math.round((deck.live_rms || 0) * 260));
+    $(`deck-${prefix}-vu`).style.width = `${vuPct}%`;
+
+    drawEnergyCanvas($(`canvas-deck-${prefix}`), deck, plan, accentHex);
+  }
+
+  function renderQueue(snap) {
+    const list = $("queue-list");
+    const queue = snap.queue || [];
+    $("playlist-title").textContent = snap.playlist_name || "Active Queue";
+    $("queue-count").textContent = `${queue.length} track${queue.length === 1 ? "" : "s"}`;
+
+    if (queue.length === 0) {
+      list.innerHTML = `<div class="queue-empty">No tracks queued yet. Load a Spotify playlist or tap <strong>Demo Party Set</strong> to start the autonomous DJ.</div>`;
+      return;
+    }
+
+    const deckAID = snap.deck_a && snap.deck_a.track ? snap.deck_a.track.id : "";
+    const deckBID = snap.deck_b && snap.deck_b.track ? snap.deck_b.track.id : "";
+
+    list.innerHTML = queue.map((t, idx) => {
+      let cls = "queue-item";
+      let badge = t.played ? "PLAYED" : "QUEUED";
+      if (t.id === deckAID) {
+        cls += " is-deck-a";
+        badge = snap.deck_a.playing ? "LIVE · A" : "CUED · A";
+      } else if (t.id === deckBID) {
+        cls += " is-deck-b";
+        badge = snap.deck_b.playing ? "LIVE · B" : "CUED · B";
+      } else if (t.played) {
+        cls += " is-played";
+      }
+
+      const bpmText = t.bpm > 0 ? `${t.bpm.toFixed(1)} BPM` : "-- BPM";
+      const keyText = t.key || "--";
+      const durText = formatTime(t.duration);
+
+      return `
+        <div class="${cls}">
+          <span class="q-idx mono">${String(idx + 1).padStart(2, "0")}</span>
+          <div>
+            <div class="q-title">${escapeHTML(t.title)}</div>
+            <div class="q-artist">${escapeHTML(t.artist)}</div>
+          </div>
+          <span class="q-chip q-hide-sm">${bpmText} · ${escapeHTML(keyText)}</span>
+          <span class="q-chip q-hide-sm">${durText}</span>
+          <span class="q-status">${badge}</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function escapeHTML(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderTelemetry(snap) {
+    // Engine state & status
+    const stateEl = $("engine-state");
+    stateEl.textContent = (snap.state || "idle").toUpperCase();
+    stateEl.className = `state-chip ${snap.state || "idle"}`;
+    $("status-message").textContent = snap.status_message || "";
+
+    // Master VU
+    const masterPct = Math.min(100, Math.round((snap.master_rms || 0) * 260));
+    $("master-vu").style.width = `${masterPct}%`;
+
+    // Auth indicators
+    const auth = snap.auth || {};
+    $("auth-dot").classList.toggle("on", Boolean(auth.authenticated));
+    $("auth-btn-label").textContent = auth.authenticated ? `Spotify: ${auth.user_display || "Connected"}` : "Spotify Setup";
+    $("auth-connected-bar").classList.toggle("hidden", !auth.authenticated);
+    if (auth.authenticated) {
+      $("auth-user-detail").textContent = `${auth.user_display || "Authenticated"} (${auth.method || "token"})`;
+    } else if (!authPanelAutoOpened && (!snap.queue || snap.queue.length === 0)) {
+      // Automatically surface Setup Panel on cold boot when unauthenticated & idle.
+      authPanelAutoOpened = true;
+      $("auth-panel").classList.remove("hidden");
+    }
+
+    // Decks
+    renderDeck("a", snap.deck_a || {}, snap.active_deck === "A", snap.current_plan, "#e89b3c");
+    renderDeck("b", snap.deck_b || {}, snap.active_deck === "B", snap.current_plan, "#2fb4b8");
+
+    // Crossfader thumb (inset 18px on each side of rail)
+    const xf = Math.min(1, Math.max(0, snap.crossfader || 0));
+    $("xfader-thumb").style.left = `calc(${(xf * 100).toFixed(1)}% - ${(xf * 36).toFixed(1)}px)`;
+
+    // MixPlan summary
+    const plan = snap.current_plan;
+    if (snap.state === "mixing" && plan) {
+      const pct = Math.round((snap.mix_progress || 0) * 100);
+      $("mix-plan-summary").textContent = `MIXING ${pct}% · ${plan.transition_bars} BARS · BASS SWAP @ 50%`;
+    } else if (plan) {
+      $("mix-plan-summary").textContent = `ARMED MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
+    } else {
+      $("mix-plan-summary").textContent = "No transition armed";
+    }
+
+    // Playback mode buttons
+    if (snap.playback_mode) {
+      currentMode = snap.playback_mode;
+      document.querySelectorAll(".mode-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.mode === currentMode);
+      });
+    }
+
+    // Queue
+    renderQueue(snap);
+  }
+
+  // --- UI Event Wiring ---
+  $("btn-toggle-auth").addEventListener("click", () => {
+    $("auth-panel").classList.toggle("hidden");
+  });
+  $("btn-close-auth").addEventListener("click", () => {
+    $("auth-panel").classList.add("hidden");
+  });
+
+  // Auth tabs
+  const switchAuthTab = (mode) => {
+    const isOAuth = mode === "oauth";
+    $("tab-oauth").classList.toggle("active", isOAuth);
+    $("tab-oauth").setAttribute("aria-selected", String(isOAuth));
+    $("tab-token").classList.toggle("active", !isOAuth);
+    $("tab-token").setAttribute("aria-selected", String(!isOAuth));
+    $("form-oauth").classList.toggle("hidden", !isOAuth);
+    $("form-token").classList.toggle("hidden", isOAuth);
+    setFeedback($("auth-feedback"), "", "");
+  };
+  $("tab-oauth").addEventListener("click", () => switchAuthTab("oauth"));
+  $("tab-token").addEventListener("click", () => switchAuthTab("token"));
+
+  $("form-oauth").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = $("auth-feedback");
+    setFeedback(fb, "Generating Spotify OAuth URL...", "");
+    try {
+      const data = await postJSON("/api/auth/spotify", {
+        mode: "oauth",
+        client_id: $("input-client-id").value.trim(),
+        client_secret: $("input-client-secret").value.trim(),
+        redirect_url: `${window.location.origin}/callback`,
+      });
+      if (data.auth_url) {
+        setFeedback(fb, "Redirecting to Spotify login...", "ok");
+        window.location.href = data.auth_url;
+      }
+    } catch (err) {
+      setFeedback(fb, err.message, "error");
+    }
+  });
+
+  $("form-token").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = $("auth-feedback");
+    setFeedback(fb, "Validating and storing Spotify token...", "");
+    try {
+      await postJSON("/api/auth/spotify", {
+        mode: "token",
+        access_token: $("input-access-token").value.trim(),
+        refresh_token: $("input-refresh-token").value.trim(),
+      });
+      $("input-access-token").value = "";
+      $("input-refresh-token").value = "";
+      setFeedback(fb, "Spotify token injected into engine memory.", "ok");
+    } catch (err) {
+      setFeedback(fb, err.message, "error");
+    }
+  });
+
+  $("btn-auth-logout").addEventListener("click", async () => {
+    try {
+      await postJSON("/api/auth/spotify/logout");
+      setFeedback($("auth-feedback"), "Disconnected Spotify credentials.", "");
+    } catch (err) {
+      setFeedback($("auth-feedback"), err.message, "error");
+    }
+  });
+
+  // Live Browser Audio Monitor
+  $("btn-monitor").addEventListener("click", () => {
+    const audioEl = $("monitor-audio");
+    const btn = $("btn-monitor");
+    const dot = $("monitor-dot");
+    monitorActive = !monitorActive;
+    btn.setAttribute("aria-pressed", String(monitorActive));
+    dot.classList.toggle("on", monitorActive);
+    if (monitorActive) {
+      audioEl.src = `/api/audio/monitor?t=${Date.now()}`;
+      audioEl.play().catch((err) => {
+        console.warn("Audio monitor play blocked:", err);
+      });
+    } else {
+      audioEl.pause();
+      audioEl.removeAttribute("src");
+      audioEl.load();
+    }
+  });
+
+  // Transport controls
+  const bindControl = (btnId, endpoint) => {
+    $(btnId).addEventListener("click", async () => {
+      try {
+        await postJSON(endpoint);
+      } catch (err) {
+        $("status-message").textContent = err.message;
+      }
+    });
+  };
+  bindControl("btn-play", "/api/control/play");
+  bindControl("btn-pause", "/api/control/pause");
+  bindControl("btn-mix-now", "/api/control/mix-now");
+  bindControl("btn-skip", "/api/control/skip");
+
+  // Playlist loader
+  $("form-playlist").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const uri = $("input-playlist-uri").value.trim();
+    if (!uri) return;
+    try {
+      $("status-message").textContent = "Loading playlist...";
+      await postJSON("/api/playlist/load", { uri, mode: currentMode });
+    } catch (err) {
+      $("status-message").textContent = err.message;
+    }
+  });
+
+  $("btn-load-demo").addEventListener("click", async () => {
+    try {
+      $("status-message").textContent = "Loading built-in Demo Party Set...";
+      $("auth-panel").classList.add("hidden");
+      await postJSON("/api/playlist/load", { uri: "demo:party", mode: currentMode });
+    } catch (err) {
+      $("status-message").textContent = err.message;
+    }
+  });
+
+  // Playback mode selector
+  document.querySelectorAll(".mode-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const mode = btn.dataset.mode;
+      currentMode = mode;
+      document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      try {
+        await postJSON("/api/mode", { mode });
+      } catch (err) {
+        $("status-message").textContent = err.message;
+      }
+    });
+  });
+
+  // Handle OAuth redirect feedback query params (?auth=ok or ?auth_error=...)
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("auth") === "ok") {
+    $("auth-panel").classList.remove("hidden");
+    setFeedback($("auth-feedback"), "Spotify OAuth connected successfully.", "ok");
+    window.history.replaceState({}, "", "/");
+  } else if (params.get("auth_error")) {
+    $("auth-panel").classList.remove("hidden");
+    setFeedback($("auth-feedback"), `Spotify OAuth failed: ${params.get("auth_error")}`, "error");
+    window.history.replaceState({}, "", "/");
+  }
+
+  // Redraw canvases cleanly on window resize
+  window.addEventListener("resize", () => {
+    if (lastSnapshot) renderTelemetry(lastSnapshot);
+  });
+
+  connectTelemetry();
+})();

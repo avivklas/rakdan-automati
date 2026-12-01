@@ -1,0 +1,288 @@
+package audio
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sync"
+	"time"
+)
+
+// OutputSink consumes real-time interleaved stereo float32 PCM blocks from AudioMixer.
+type OutputSink interface {
+	WriteFrames(interleaved []float32) error
+	Close() error
+}
+
+// ClockedNullSink paces audio output in real time without requiring physical audio hardware.
+type ClockedNullSink struct {
+	SampleRate int
+	Channels   int
+	FastMode   bool // If true, skips real-time sleeping (useful in automated tests)
+	nextTick   time.Time
+}
+
+// NewClockedNullSink creates a paced virtual audio sink.
+func NewClockedNullSink(sampleRate, channels int, fastMode bool) *ClockedNullSink {
+	if sampleRate <= 0 {
+		sampleRate = DefaultSampleRate
+	}
+	if channels <= 0 {
+		channels = DefaultChannels
+	}
+	return &ClockedNullSink{
+		SampleRate: sampleRate,
+		Channels:   channels,
+		FastMode:   fastMode,
+	}
+}
+
+func (s *ClockedNullSink) WriteFrames(interleaved []float32) error {
+	if s.FastMode || len(interleaved) == 0 {
+		return nil
+	}
+	frames := len(interleaved) / s.Channels
+	blockDur := time.Duration(float64(frames) / float64(s.SampleRate) * float64(time.Second))
+	now := time.Now()
+	if s.nextTick.IsZero() || now.Sub(s.nextTick) > 250*time.Millisecond {
+		s.nextTick = now.Add(blockDur)
+		time.Sleep(blockDur)
+		return nil
+	}
+	s.nextTick = s.nextTick.Add(blockDur)
+	if wait := time.Until(s.nextTick); wait > 0 {
+		time.Sleep(wait)
+	}
+	return nil
+}
+
+func (s *ClockedNullSink) Close() error { return nil }
+
+// ALSAOutput pipes 16-bit stereo PCM to Raspberry Pi / Linux speakers via aplay
+// without requiring CGo, enabling effortless cross-compilation to ARM64/ARMv7.
+type ALSAOutput struct {
+	Device     string
+	SampleRate int
+	Channels   int
+
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	pcmBuf  []byte
+	started bool
+}
+
+// NewALSAOutput creates an ALSA audio output sink targeting the specified ALSA device (e.g. "default", "hw:0,0").
+func NewALSAOutput(device string, sampleRate, channels int) *ALSAOutput {
+	if device == "" {
+		device = "default"
+	}
+	if sampleRate <= 0 {
+		sampleRate = DefaultSampleRate
+	}
+	if channels <= 0 {
+		channels = DefaultChannels
+	}
+	return &ALSAOutput{
+		Device:     device,
+		SampleRate: sampleRate,
+		Channels:   channels,
+	}
+}
+
+func (a *ALSAOutput) ensureStarted() error {
+	if a.started {
+		return nil
+	}
+	cmd := exec.Command(
+		"aplay",
+		"-q",
+		"-t", "raw",
+		"-f", "S16_LE",
+		"-c", fmt.Sprintf("%d", a.Channels),
+		"-r", fmt.Sprintf("%d", a.SampleRate),
+		"-D", a.Device,
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("aplay stdin pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start aplay on device %q: %w", a.Device, err)
+	}
+	a.cmd = cmd
+	a.stdin = stdin
+	a.started = true
+	return nil
+}
+
+func (a *ALSAOutput) WriteFrames(interleaved []float32) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.ensureStarted(); err != nil {
+		return err
+	}
+	a.pcmBuf = Float32ToInt16Bytes(interleaved, a.pcmBuf)
+	_, err := a.stdin.Write(a.pcmBuf)
+	return err
+}
+
+func (a *ALSAOutput) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.started {
+		return nil
+	}
+	a.started = false
+	if a.stdin != nil {
+		_ = a.stdin.Close()
+	}
+	if a.cmd != nil {
+		return a.cmd.Wait()
+	}
+	return nil
+}
+
+// WAVFileOutput records the live mixer output directly to a WAV file on disk.
+type WAVFileOutput struct {
+	mu         sync.Mutex
+	file       *os.File
+	sampleRate int
+	channels   int
+	dataBytes  uint32
+	pcmBuf     []byte
+}
+
+// NewWAVFileOutput opens a WAV file for writing live mixed audio.
+func NewWAVFileOutput(path string, sampleRate, channels int) (*WAVFileOutput, error) {
+	if sampleRate <= 0 {
+		sampleRate = DefaultSampleRate
+	}
+	if channels <= 0 {
+		channels = DefaultChannels
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := WriteWAVHeader(f, sampleRate, channels, 16, 0); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &WAVFileOutput{
+		file:       f,
+		sampleRate: sampleRate,
+		channels:   channels,
+	}, nil
+}
+
+func (w *WAVFileOutput) WriteFrames(interleaved []float32) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	w.pcmBuf = Float32ToInt16Bytes(interleaved, w.pcmBuf)
+	n, err := w.file.Write(w.pcmBuf)
+	w.dataBytes += uint32(n)
+	return err
+}
+
+func (w *WAVFileOutput) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	// Patch final RIFF/data byte lengths at the start of the file.
+	if _, err := w.file.Seek(0, io.SeekStart); err == nil {
+		_ = WriteWAVHeader(w.file, w.sampleRate, w.channels, 16, w.dataBytes)
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
+}
+
+// MonitorHub fans out raw S16_LE PCM chunks to browser clients listening on /api/audio/monitor.
+type MonitorHub struct {
+	mu      sync.RWMutex
+	clients map[chan []byte]struct{}
+	pcmBuf  []byte
+}
+
+// NewMonitorHub creates a non-blocking audio stream hub for remote live monitoring.
+func NewMonitorHub() *MonitorHub {
+	return &MonitorHub{
+		clients: make(map[chan []byte]struct{}),
+	}
+}
+
+// Subscribe registers a listener channel that receives S16_LE PCM packets.
+func (h *MonitorHub) Subscribe() (<-chan []byte, func()) {
+	ch := make(chan []byte, 64)
+	h.mu.Lock()
+	h.clients[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch, func() {
+		h.mu.Lock()
+		if _, ok := h.clients[ch]; ok {
+			delete(h.clients, ch)
+			close(ch)
+		}
+		h.mu.Unlock()
+	}
+}
+
+// Broadcast converts float32 frames to S16_LE bytes and pushes to all active listeners without blocking.
+func (h *MonitorHub) Broadcast(interleaved []float32) {
+	h.mu.RLock()
+	if len(h.clients) == 0 {
+		h.mu.RUnlock()
+		return
+	}
+	raw := Float32ToInt16Bytes(interleaved, nil)
+	for ch := range h.clients {
+		select {
+		case ch <- raw:
+		default:
+			// Drop frame for slow browser client rather than stalling real-time audio.
+		}
+	}
+	h.mu.RUnlock()
+}
+
+// TeeSink writes mixed PCM to a primary OutputSink and fans out copies to MonitorHub (and optional recorder).
+type TeeSink struct {
+	Primary  OutputSink
+	Monitor  *MonitorHub
+	Recorder OutputSink
+}
+
+func (t *TeeSink) WriteFrames(interleaved []float32) error {
+	if t.Monitor != nil {
+		t.Monitor.Broadcast(interleaved)
+	}
+	if t.Recorder != nil {
+		_ = t.Recorder.WriteFrames(interleaved)
+	}
+	if t.Primary != nil {
+		return t.Primary.WriteFrames(interleaved)
+	}
+	return nil
+}
+
+func (t *TeeSink) Close() error {
+	var firstErr error
+	if t.Primary != nil {
+		if err := t.Primary.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if t.Recorder != nil {
+		if err := t.Recorder.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}

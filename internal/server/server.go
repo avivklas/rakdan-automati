@@ -1,0 +1,374 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"autonomous-dj/internal/audio"
+	"autonomous-dj/internal/dj"
+	spotifyclient "autonomous-dj/internal/spotify"
+	"autonomous-dj/web"
+)
+
+// Server hosts the embedded Web Remote UI, REST control APIs, Spotify OAuth callback,
+// WebSocket live telemetry stream, and optional live WAV audio monitor.
+type Server struct {
+	controller *dj.Controller
+	spotify    *spotifyclient.Manager
+	monitor    *audio.MonitorHub
+	mux        *http.ServeMux
+	upgrader   websocket.Upgrader
+}
+
+// New constructs the HTTP/WebSocket server for the Autonomous Party DJ system.
+func New(controller *dj.Controller, sp *spotifyclient.Manager, monitor *audio.MonitorHub) *Server {
+	s := &Server{
+		controller: controller,
+		spotify:    sp,
+		monitor:    monitor,
+		mux:        http.NewServeMux(),
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  1024,
+			WriteBufferSize: 8192,
+			// LAN-only appliance remote — accept local network origins cleanly.
+			CheckOrigin: func(r *http.Request) bool { return true },
+		},
+	}
+	s.registerRoutes()
+	return s
+}
+
+// Handler returns the root http.Handler.
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Server) registerRoutes() {
+	// Embedded static Web Remote UI.
+	staticFS := http.FileServer(http.FS(web.Assets))
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			data, err := fs.ReadFile(web.Assets, "index.html")
+			if err != nil {
+				http.Error(w, "embedded UI missing", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(data)
+			return
+		}
+		staticFS.ServeHTTP(w, r)
+	})
+
+	// Spotify OAuth2 callback & runtime auth API.
+	s.mux.HandleFunc("/callback", s.handleSpotifyCallback)
+	s.mux.HandleFunc("/api/auth/spotify", s.handleSpotifyAuth)
+	s.mux.HandleFunc("/api/auth/spotify/logout", s.handleSpotifyLogout)
+
+	// Engine status & playlist management.
+	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/playlist/load", s.handleLoadPlaylist)
+	s.mux.HandleFunc("/api/mode", s.handleSetMode)
+
+	// Immediate DJ transport controls.
+	s.mux.HandleFunc("/api/control/play", s.handleControl(dj.CmdPlay))
+	s.mux.HandleFunc("/api/control/pause", s.handleControl(dj.CmdPause))
+	s.mux.HandleFunc("/api/control/skip", s.handleControl(dj.CmdSkip))
+	s.mux.HandleFunc("/api/control/mix-now", s.handleControl(dj.CmdMixNow))
+	s.mux.HandleFunc("/api/control/stop", s.handleControl(dj.CmdStop))
+
+	// Live telemetry WebSocket & live WAV audio monitor.
+	s.mux.HandleFunc("/ws/telemetry", s.handleTelemetryWS)
+	s.mux.HandleFunc("/api/audio/monitor", s.handleAudioMonitor)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.controller.Snapshot())
+}
+
+type spotifyAuthRequest struct {
+	Mode         string `json:"mode"` // "oauth" or "token" (auto-detected if omitted)
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
+	RedirectURL  string `json:"redirect_url"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int    `json:"expires_in"`
+}
+
+func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req spotifyAuthRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		if req.AccessToken != "" {
+			mode = "token"
+		} else {
+			mode = "oauth"
+		}
+	}
+
+	switch mode {
+	case "token":
+		if err := s.spotify.InjectToken(r.Context(), req.AccessToken, req.RefreshToken, req.ExpiresIn); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "authenticated",
+			"auth":   s.spotify.Status(),
+		})
+
+	case "oauth":
+		redirectURL := strings.TrimSpace(req.RedirectURL)
+		if redirectURL == "" {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			redirectURL = fmt.Sprintf("%s://%s/callback", scheme, r.Host)
+		}
+		authURL, err := s.spotify.StartOAuthFlow(req.ClientID, req.ClientSecret, redirectURL)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"auth_url":     authURL,
+			"redirect_url": redirectURL,
+		})
+
+	default:
+		writeError(w, http.StatusBadRequest, "mode must be 'oauth' or 'token'")
+	}
+}
+
+func (s *Server) handleSpotifyCallback(w http.ResponseWriter, r *http.Request) {
+	if errParam := r.URL.Query().Get("error"); errParam != "" {
+		http.Redirect(w, r, "/?auth_error="+url.QueryEscape(errParam), http.StatusFound)
+		return
+	}
+	if err := s.spotify.HandleCallback(r); err != nil {
+		http.Redirect(w, r, "/?auth_error="+url.QueryEscape(err.Error()), http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, "/?auth=ok", http.StatusFound)
+}
+
+func (s *Server) handleSpotifyLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_ = s.spotify.Clear()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "disconnected", "auth": s.spotify.Status()})
+}
+
+type loadPlaylistRequest struct {
+	URI  string `json:"uri"`
+	Mode string `json:"mode"`
+}
+
+func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req loadPlaylistRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	uri := strings.TrimSpace(req.URI)
+	if uri == "" {
+		writeError(w, http.StatusBadRequest, "playlist uri is required")
+		return
+	}
+	mode := dj.ParsePlaybackMode(req.Mode)
+
+	var (
+		name   string
+		tracks []dj.PlaylistTrack
+		err    error
+	)
+	if strings.EqualFold(uri, "demo:party") || strings.EqualFold(uri, "demo") {
+		name = "Demo Electronic Party Set"
+		tracks = audio.DemoPartyPlaylist()
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		name, tracks, err = s.spotify.FetchPlaylist(ctx, uri)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	err = s.controller.SendCommand(r.Context(), dj.Command{
+		Type:         dj.CmdLoadPlaylist,
+		PlaylistName: name,
+		PlaylistURI:  uri,
+		Tracks:       tracks,
+		Mode:         mode,
+	})
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "loaded",
+		"playlist_name": name,
+		"track_count":   len(tracks),
+		"mode":          mode,
+	})
+}
+
+type setModeRequest struct {
+	Mode string `json:"mode"`
+}
+
+func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req setModeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	mode := dj.ParsePlaybackMode(req.Mode)
+	if err := s.controller.SendCommand(r.Context(), dj.Command{Type: dj.CmdSetMode, Mode: mode}); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "mode": mode})
+}
+
+func (s *Server) handleControl(cmdType dj.CommandType) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if err := s.controller.SendCommand(r.Context(), dj.Command{Type: cmdType}); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "command": cmdType})
+	}
+}
+
+func (s *Server) handleTelemetryWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("ws upgrade error: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	ch, unsub := s.controller.Subscribe()
+	defer unsub()
+
+	// Drain client messages so control frames (close/ping/pong) are handled properly.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			return
+		case <-r.Context().Done():
+			return
+		case snap, ok := <-ch:
+			if !ok {
+				return
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
+			if err := conn.WriteJSON(snap); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleAudioMonitor(w http.ResponseWriter, r *http.Request) {
+	if s.monitor == nil {
+		writeError(w, http.StatusServiceUnavailable, "audio monitor disabled")
+		return
+	}
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+
+	flusher, _ := w.(http.Flusher)
+	if err := audio.WriteWAVHeader(w, audio.DefaultSampleRate, audio.DefaultChannels, 16, 0xFFFFFFFF); err != nil {
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	ch, unsub := s.monitor.Subscribe()
+	defer unsub()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case chunk, ok := <-ch:
+			if !ok {
+				return
+			}
+			if _, err := w.Write(chunk); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					return
+				}
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

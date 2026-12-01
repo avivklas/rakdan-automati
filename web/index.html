@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Autonomous Party DJ System — Local network remote control for beatmatched, EQ-aware automated mixing on Raspberry Pi." />
+  <title>AutoDJ — Autonomous Party DJ Remote</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Hardware Utility Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">AUTODJ</h1>
+          <p class="brand-sub">Autonomous Party Engine</p>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <div class="meter-group" title="Master Output Level">
+          <span class="meter-label">MASTER</span>
+          <div class="vu-track"><div id="master-vu" class="vu-fill"></div></div>
+        </div>
+
+        <button id="btn-monitor" class="btn btn-ghost" type="button" aria-pressed="false">
+          <span class="btn-dot" id="monitor-dot"></span>
+          <span>Live Monitor</span>
+        </button>
+
+        <button id="btn-toggle-auth" class="btn btn-ghost" type="button">
+          <span class="btn-dot" id="auth-dot"></span>
+          <span id="auth-btn-label">Spotify Setup</span>
+        </button>
+
+        <div class="ws-indicator" id="ws-status" title="WebSocket Telemetry Connection">
+          <span class="ws-dot"></span>
+          <span class="ws-text">CONNECTING</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Status Banner -->
+    <div class="status-strip" role="status" aria-live="polite">
+      <span class="state-chip" id="engine-state">IDLE</span>
+      <span class="status-msg" id="status-message">Connecting to DJ engine...</span>
+    </div>
+
+    <!-- Collapsible Runtime Spotify Setup / Credentials Panel -->
+    <section id="auth-panel" class="panel auth-panel hidden" aria-label="Spotify Runtime Credentials">
+      <div class="panel-header">
+        <div>
+          <h2>Spotify Runtime Setup</h2>
+          <p class="panel-hint">Credentials stay in Raspberry Pi memory (and optional local token file). No remote login needed on LAN.</p>
+        </div>
+        <button id="btn-close-auth" class="btn btn-subtle" type="button">Hide</button>
+      </div>
+
+      <div id="auth-connected-bar" class="auth-connected hidden">
+        <div>
+          <strong>Connected to Spotify</strong>
+          <span id="auth-user-detail" class="mono"></span>
+        </div>
+        <button id="btn-auth-logout" class="btn btn-danger-outline" type="button">Disconnect</button>
+      </div>
+
+      <div class="auth-tabs" role="tablist">
+        <button id="tab-oauth" class="tab active" role="tab" aria-selected="true" type="button">OAuth Login (Client ID &amp; Secret)</button>
+        <button id="tab-token" class="tab" role="tab" aria-selected="false" type="button">Inject Access Token</button>
+      </div>
+
+      <form id="form-oauth" class="auth-form">
+        <div class="field-grid">
+          <label class="field">
+            <span>Spotify Client ID</span>
+            <input id="input-client-id" type="text" autocomplete="off" placeholder="e.g. 9f2c8d..." required />
+          </label>
+          <label class="field">
+            <span>Spotify Client Secret</span>
+            <input id="input-client-secret" type="password" autocomplete="off" placeholder="Paste Client Secret" required />
+          </label>
+        </div>
+        <div class="redirect-hint">
+          <span>Add this Redirect URI in your Spotify Developer Dashboard:</span>
+          <code id="redirect-uri-display"></code>
+        </div>
+        <div class="form-actions">
+          <button id="btn-start-oauth" class="btn btn-primary" type="submit">Authorize with Spotify</button>
+        </div>
+      </form>
+
+      <form id="form-token" class="auth-form hidden">
+        <div class="field-grid">
+          <label class="field">
+            <span>OAuth Access Token</span>
+            <input id="input-access-token" type="password" autocomplete="off" placeholder="BQA..." required />
+          </label>
+          <label class="field">
+            <span>Refresh Token (Optional)</span>
+            <input id="input-refresh-token" type="password" autocomplete="off" placeholder="AQD..." />
+          </label>
+        </div>
+        <div class="form-actions">
+          <button id="btn-inject-token" class="btn btn-primary" type="submit">Inject Token</button>
+        </div>
+      </form>
+
+      <p id="auth-feedback" class="feedback-line" aria-live="polite"></p>
+    </section>
+
+    <!-- Dual Hardware Deck Console -->
+    <main class="decks-grid">
+      <!-- DECK A -->
+      <article id="deck-a-card" class="deck-card deck-a">
+        <div class="deck-header">
+          <div class="deck-id-group">
+            <span class="deck-badge">DECK A</span>
+            <span id="deck-a-role" class="deck-role">STANDBY</span>
+          </div>
+          <div class="deck-readouts">
+            <span class="beat-led" id="deck-a-beat" title="Beat Phase"></span>
+            <span class="key-badge mono" id="deck-a-key">--</span>
+            <div class="bpm-box">
+              <span class="bpm-value mono" id="deck-a-bpm">---.-</span>
+              <span class="bpm-unit">BPM</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="track-info">
+          <h2 id="deck-a-title" class="track-title">No Track Loaded</h2>
+          <p id="deck-a-artist" class="track-artist">Load a playlist or Demo Party Set</p>
+        </div>
+
+        <div class="waveform-wrap">
+          <canvas id="canvas-deck-a" class="waveform-canvas" width="600" height="108" aria-label="Deck A energy curve and cue markers"></canvas>
+          <div class="time-row mono">
+            <span id="deck-a-pos">0:00</span>
+            <span id="deck-a-cues" class="cue-summary">CUE IN -- · OUT --</span>
+            <span id="deck-a-dur">0:00</span>
+          </div>
+        </div>
+
+        <div class="deck-footer">
+          <div class="eq-strip" aria-label="Deck A 3-Band EQ">
+            <div class="eq-band">
+              <span class="eq-label">LOW</span>
+              <div class="eq-bar"><div id="deck-a-eq-low" class="eq-fill"></div></div>
+            </div>
+            <div class="eq-band">
+              <span class="eq-label">MID</span>
+              <div class="eq-bar"><div id="deck-a-eq-mid" class="eq-fill"></div></div>
+            </div>
+            <div class="eq-band">
+              <span class="eq-label">HIGH</span>
+              <div class="eq-bar"><div id="deck-a-eq-high" class="eq-fill"></div></div>
+            </div>
+          </div>
+          <div class="deck-meta-right mono">
+            <span id="deck-a-pitch">0.0%</span>
+            <div class="deck-vu"><div id="deck-a-vu" class="deck-vu-fill"></div></div>
+          </div>
+        </div>
+      </article>
+
+      <!-- DECK B -->
+      <article id="deck-b-card" class="deck-card deck-b">
+        <div class="deck-header">
+          <div class="deck-id-group">
+            <span class="deck-badge">DECK B</span>
+            <span id="deck-b-role" class="deck-role">STANDBY</span>
+          </div>
+          <div class="deck-readouts">
+            <span class="beat-led" id="deck-b-beat" title="Beat Phase"></span>
+            <span class="key-badge mono" id="deck-b-key">--</span>
+            <div class="bpm-box">
+              <span class="bpm-value mono" id="deck-b-bpm">---.-</span>
+              <span class="bpm-unit">BPM</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="track-info">
+          <h2 id="deck-b-title" class="track-title">No Track Loaded</h2>
+          <p id="deck-b-artist" class="track-artist">Standby deck pre-fetches next track</p>
+        </div>
+
+        <div class="waveform-wrap">
+          <canvas id="canvas-deck-b" class="waveform-canvas" width="600" height="108" aria-label="Deck B energy curve and cue markers"></canvas>
+          <div class="time-row mono">
+            <span id="deck-b-pos">0:00</span>
+            <span id="deck-b-cues" class="cue-summary">CUE IN -- · OUT --</span>
+            <span id="deck-b-dur">0:00</span>
+          </div>
+        </div>
+
+        <div class="deck-footer">
+          <div class="eq-strip" aria-label="Deck B 3-Band EQ">
+            <div class="eq-band">
+              <span class="eq-label">LOW</span>
+              <div class="eq-bar"><div id="deck-b-eq-low" class="eq-fill"></div></div>
+            </div>
+            <div class="eq-band">
+              <span class="eq-label">MID</span>
+              <div class="eq-bar"><div id="deck-b-eq-mid" class="eq-fill"></div></div>
+            </div>
+            <div class="eq-band">
+              <span class="eq-label">HIGH</span>
+              <div class="eq-bar"><div id="deck-b-eq-high" class="eq-fill"></div></div>
+            </div>
+          </div>
+          <div class="deck-meta-right mono">
+            <span id="deck-b-pitch">0.0%</span>
+            <div class="deck-vu"><div id="deck-b-vu" class="deck-vu-fill"></div></div>
+          </div>
+        </div>
+      </article>
+    </main>
+
+    <!-- Mixer Crossfader, MixPlan Telemetry & Transport Controls -->
+    <section class="panel mixer-console" aria-label="Mixer and Transport Controls">
+      <div class="crossfader-section">
+        <div class="xfader-labels mono">
+          <span class="label-a">DECK A</span>
+          <span id="mix-plan-summary" class="mix-plan-text">No transition armed</span>
+          <span class="label-b">DECK B</span>
+        </div>
+        <div class="xfader-rail">
+          <div class="xfader-ticks" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <div id="xfader-thumb" class="xfader-thumb" style="left: 0%;"></div>
+        </div>
+      </div>
+
+      <div class="transport-row">
+        <button id="btn-play" class="btn btn-transport btn-play" type="button">PLAY</button>
+        <button id="btn-pause" class="btn btn-transport" type="button">PAUSE</button>
+        <button id="btn-mix-now" class="btn btn-transport btn-accent" type="button">MIX NOW</button>
+        <button id="btn-skip" class="btn btn-transport" type="button">SKIP</button>
+      </div>
+    </section>
+
+    <!-- Playlist Loader & Live Queue -->
+    <section class="panel queue-panel" aria-label="Playlist and Queue">
+      <div class="queue-controls">
+        <form id="form-playlist" class="playlist-form">
+          <input
+            id="input-playlist-uri"
+            type="text"
+            placeholder="Paste Spotify Playlist URI or URL (spotify:playlist:...)"
+            aria-label="Spotify Playlist URI or URL"
+          />
+          <button id="btn-load-playlist" class="btn btn-primary" type="submit">Load Playlist</button>
+          <button id="btn-load-demo" class="btn btn-subtle" type="button" title="Load built-in 6-track electronic party set for immediate live DSP & beatmatching">
+            Demo Party Set
+          </button>
+        </form>
+
+        <div class="mode-selector" role="group" aria-label="Playback Mode">
+          <button class="mode-btn active" data-mode="sequential" type="button">Sequential</button>
+          <button class="mode-btn" data-mode="random" type="button">Random</button>
+          <button class="mode-btn" data-mode="energy_sort" type="button">Energy Sort</button>
+        </div>
+      </div>
+
+      <div class="queue-header">
+        <h2 id="playlist-title">Active Queue</h2>
+        <span id="queue-count" class="mono queue-count">0 tracks</span>
+      </div>
+
+      <div id="queue-list" class="queue-list">
+        <div class="queue-empty">No tracks queued yet. Load a Spotify playlist or tap <strong>Demo Party Set</strong> to start the autonomous DJ.</div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Hidden live WAV audio element for optional browser monitoring -->
+  <audio id="monitor-audio" preload="none"></audio>
+
+  <script src="/app.js"></script>
+</body>
+</html>
