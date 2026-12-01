@@ -70,19 +70,18 @@ Once installed, open `http://<raspberry-pi-ip>:8080` from any phone or laptop on
 - `web/` — Vanilla HTML5/CSS/JS tactile DJ remote embedded via `//go:embed`.
 - `install.sh` & `deploy/` — 1-click Raspberry Pi installer, `systemd` unit, and `asound.conf` ALSA loopback guide.
 
-## Connect Spotify at Runtime (Works Without Plain HTTP Callbacks)
+## Connect Spotify at Runtime (Trusted HTTPS Callback, Zero Pi TLS Needed)
 
-Spotify blocks plain `http://` LAN callback URLs (`http://<pi-ip>:8080/callback`) and does not support direct username/password login against the Spotify Web API. Rakdan Automati supports **4 working methods** out of the box—open **Spotify Setup** in the Web Remote:
+Spotify requires `https://` redirect URIs and does not support direct username/password login against the Spotify Web API. Rakdan Automati supports **4 working methods** out of the box—open **Spotify Setup** in the Web Remote:
 
-1. **Quick Connect — Public Playlists (Zero Callback Needed, Recommended)**:
-   - Uses OAuth2 **Client Credentials** (`Client ID` + `Client Secret` only).
-   - No Redirect URI, no HTTPS, and no browser redirect required—works immediately for any public/shareable Spotify playlist.
-2. **Full Account — OAuth2 PKCE (`http://127.0.0.1:8080/callback` + Paste-Back)**:
-   - Register `http://127.0.0.1:8080/callback` in your Spotify Developer Dashboard (Spotify explicitly permits HTTP on the `127.0.0.1` loopback literal).
-   - Client Secret is optional with PKCE `S256`. Click **Open Spotify Login**, approve in the new tab, then copy the `http://127.0.0.1:8080/callback?code=...` URL from your browser's address bar and paste it into Step 2 in the Web Remote.
+1. **Full Account — OAuth2 PKCE via Trusted GitHub Pages HTTPS Relay (Recommended)**:
+   - Add `https://avivklas.github.io/rakdan-automati/callback.html` in your Spotify Developer Dashboard → **Redirect URIs**.
+   - Paste your Spotify **Client ID** (Client Secret is optional with PKCE `S256`) and click **Authorize with Spotify**.
+   - After you approve, the static GitHub Pages callback runs 100% locally in your browser and automatically redirects straight back to your Raspberry Pi `/callback`—giving you full access to browse and select all your **private**, collaborative, and public playlists!
+2. **Quick Connect — Public Playlists (App Key Only)**:
+   - Uses OAuth2 **Client Credentials** (`Client ID` + `Client Secret`). No browser login needed, but can only load public playlists by URI.
 3. **Built-in HTTPS (`--tls` / `RAKDAN_TLS=true`)**:
-   - Install with `curl -fsSL https://raw.githubusercontent.com/avivklas/rakdan-automati/main/install.sh | sudo bash -s -- --tls` (or set `RAKDAN_TLS=true` in `/etc/rakdan-automati/rakdan-automati.env`).
-   - Auto-generates a self-signed ECDSA TLS certificate for your Pi's LAN IP so you can register `https://<pi-ip>:8443/callback` directly in Spotify.
+   - Install with `curl -fsSL https://raw.githubusercontent.com/avivklas/rakdan-automati/main/install.sh | sudo bash -s -- --tls` to auto-generate a self-signed TLS cert on `:8443` and use `https://<pi-ip>:8443/callback` directly.
 4. **Direct Token Injection**:
    - Paste an existing OAuth Access Token (+ optional Refresh Token) directly.
 

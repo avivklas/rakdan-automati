@@ -53,7 +53,7 @@
       <div class="panel-header">
         <div>
           <h2>Spotify Runtime Setup</h2>
-          <p class="panel-hint">Spotify blocks plain HTTP LAN callbacks and username/password Web API login. Use <strong>Quick Connect</strong> (no callback needed) or <strong>OAuth PKCE</strong> with <code>http://127.0.0.1</code>.</p>
+          <p class="panel-hint">Uses a trusted GitHub Pages HTTPS callback (<code>https://avivklas.github.io/rakdan-automati/callback.html</code>) that bounces securely back to your Pi—no TLS setup needed.</p>
         </div>
         <button id="btn-close-auth" class="btn btn-subtle" type="button">Hide</button>
       </div>
@@ -70,32 +70,14 @@
       </div>
 
       <div class="auth-tabs" role="tablist">
-        <button id="tab-cc" class="tab active" role="tab" aria-selected="true" type="button">Quick Connect (No Callback)</button>
-        <button id="tab-oauth" class="tab" role="tab" aria-selected="false" type="button">Full Account (OAuth PKCE)</button>
+        <button id="tab-oauth" class="tab active" role="tab" aria-selected="true" type="button">Full Account (OAuth PKCE)</button>
+        <button id="tab-cc" class="tab" role="tab" aria-selected="false" type="button">Quick Connect (Public Only)</button>
         <button id="tab-token" class="tab" role="tab" aria-selected="false" type="button">Inject Token</button>
       </div>
 
-      <!-- Tab 1: Client Credentials (Zero Callback, Public Playlists) -->
-      <form id="form-cc" class="auth-form">
-        <p class="tab-desc">Loads any public Spotify playlist with zero Redirect URI or HTTPS setup. Just paste your Spotify App Client ID &amp; Secret.</p>
-        <div class="field-grid">
-          <label class="field">
-            <span>Spotify Client ID</span>
-            <input id="input-cc-client-id" type="text" autocomplete="off" placeholder="e.g. 9f2c8d..." required />
-          </label>
-          <label class="field">
-            <span>Spotify Client Secret</span>
-            <input id="input-cc-client-secret" type="password" autocomplete="off" placeholder="Paste Client Secret" required />
-          </label>
-        </div>
-        <div class="form-actions">
-          <button id="btn-connect-cc" class="btn btn-primary" type="submit">Connect (Public Playlists)</button>
-        </div>
-      </form>
-
-      <!-- Tab 2: OAuth2 PKCE with 127.0.0.1 loopback + Paste Callback URL -->
-      <div id="form-oauth-wrap" class="auth-form hidden">
-        <p class="tab-desc">For private playlists &amp; full account access. Register the Redirect URI below in your Spotify Dashboard (Spotify explicitly allows <code>http://127.0.0.1</code> or <code>https://</code>).</p>
+      <!-- Tab 1 (Default): Full Account OAuth2 PKCE via trusted HTTPS GitHub Pages Relay -->
+      <div id="form-oauth-wrap" class="auth-form">
+        <p class="tab-desc">Accesses all your <strong>private</strong>, collaborative, and public playlists. Register the HTTPS Redirect URI below in your Spotify Developer Dashboard—after login it automatically redirects back to your Pi.</p>
         <form id="form-oauth">
           <div class="field-grid">
             <label class="field">
@@ -108,24 +90,42 @@
             </label>
           </div>
           <label class="field field-spaced">
-            <span>Redirect URI (register this exact URI in Spotify Developer Dashboard)</span>
+            <span>HTTPS Redirect URI (add this exact URL in Spotify Developer Dashboard)</span>
             <input id="input-redirect-uri" type="text" autocomplete="off" required />
           </label>
           <div class="form-actions">
-            <button id="btn-start-oauth" class="btn btn-primary" type="submit">1. Open Spotify Login</button>
+            <button id="btn-start-oauth" class="btn btn-primary" type="submit">Authorize with Spotify</button>
           </div>
         </form>
 
         <form id="form-callback" class="callback-box">
           <label class="field">
-            <span>2. Paste Redirected Callback URL (if accessing Pi remotely over LAN)</span>
-            <input id="input-callback-url" type="text" autocomplete="off" placeholder="http://127.0.0.1:8080/callback?code=AQD...&amp;state=..." />
+            <span>Manual Fallback — Paste Callback URL (only needed if auto-redirect was blocked)</span>
+            <input id="input-callback-url" type="text" autocomplete="off" placeholder="https://avivklas.github.io/rakdan-automati/callback.html?code=..." />
           </label>
           <div class="form-actions">
             <button id="btn-complete-callback" class="btn btn-subtle" type="submit">Complete Login</button>
           </div>
         </form>
       </div>
+
+      <!-- Tab 2: Client Credentials (App-Only, Public Playlists) -->
+      <form id="form-cc" class="auth-form hidden">
+        <p class="tab-desc">App-only mode: loads public Spotify playlists by URI with no browser login. Cannot list private playlists because no Spotify user is signed in.</p>
+        <div class="field-grid">
+          <label class="field">
+            <span>Spotify Client ID</span>
+            <input id="input-cc-client-id" type="text" autocomplete="off" placeholder="e.g. 9f2c8d..." required />
+          </label>
+          <label class="field">
+            <span>Spotify Client Secret</span>
+            <input id="input-cc-client-secret" type="password" autocomplete="off" placeholder="Paste Client Secret" required />
+          </label>
+        </div>
+        <div class="form-actions">
+          <button id="btn-connect-cc" class="btn btn-primary" type="submit">Connect (Public Playlists Only)</button>
+        </div>
+      </form>
 
       <!-- Tab 3: Direct Access / Refresh Token -->
       <form id="form-token" class="auth-form hidden">

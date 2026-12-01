@@ -149,7 +149,7 @@ func TestServerEndToEndTelemetryAndControls(t *testing.T) {
 		t.Fatalf("unexpected GET /api/playlists response: status=%d body=%+v", plRes.StatusCode, plBody)
 	}
 
-	// 7. Verify runtime Spotify OAuth endpoint defaults to Spotify-compliant 127.0.0.1 + PKCE S256
+	// 7. Verify runtime Spotify OAuth endpoint defaults to trusted GitHub Pages HTTPS callback + PKCE S256
 	authRes := post("/api/auth/spotify", map[string]string{
 		"mode":      "oauth",
 		"client_id": "test-client-id",
@@ -162,7 +162,7 @@ func TestServerEndToEndTelemetryAndControls(t *testing.T) {
 	if authRes.StatusCode != http.StatusOK ||
 		!strings.Contains(authURL, "accounts.spotify.com") ||
 		!strings.Contains(authURL, "code_challenge_method=S256") ||
-		!strings.HasPrefix(redirectURL, "http://127.0.0.1:") {
+		redirectURL != spotifyclient.DefaultHTTPSCallbackURL {
 		t.Fatalf("unexpected /api/auth/spotify response: status=%d body=%+v", authRes.StatusCode, authBody)
 	}
 }

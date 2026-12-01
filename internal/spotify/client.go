@@ -3,6 +3,7 @@ package spotifyclient
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,11 @@ import (
 
 	"rakdan-automati/internal/dj"
 )
+
+// DefaultHTTPSCallbackURL is the static GitHub Pages HTTPS OAuth callback relay that
+// receives Spotify's authorization code over trusted HTTPS and forwards it back to the
+// user's local Raspberry Pi instance automatically.
+const DefaultHTTPSCallbackURL = "https://avivklas.github.io/rakdan-automati/callback.html"
 
 var defaultScopes = []string{
 	spotifyauth.ScopePlaylistReadPrivate,
@@ -131,15 +137,23 @@ func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, c
 	return nil
 }
 
-// StartOAuthFlow configures runtime OAuth2 Authorization Code + PKCE (S256) flow and returns
-// the Spotify authorization URL. ClientSecret is optional when using PKCE.
-// If clientID or clientSecret are omitted, previously stored credentials are reused.
-// RedirectURL should be either http://127.0.0.1:<port>/callback (Spotify's permitted loopback
-// HTTP literal) or an https://... URL.
+// StartOAuthFlow configures runtime OAuth2 Authorization Code + PKCE (S256) flow without
+// a separate relay return origin.
 func (m *Manager) StartOAuthFlow(clientID, clientSecret, redirectURL string) (string, error) {
+	return m.StartOAuthFlowWithReturn(clientID, clientSecret, redirectURL, "")
+}
+
+// StartOAuthFlowWithReturn configures runtime OAuth2 Authorization Code + PKCE (S256) flow
+// and returns the Spotify authorization URL. ClientSecret is optional when using PKCE.
+// If clientID or clientSecret are omitted, previously stored credentials are reused.
+// When returnOrigin (e.g. "http://192.168.1.50:8080") is provided, it is encoded into the
+// signed CSRF state parameter so the static HTTPS relay (DefaultHTTPSCallbackURL) can
+// automatically redirect back to the user's Raspberry Pi /callback endpoint.
+func (m *Manager) StartOAuthFlowWithReturn(clientID, clientSecret, redirectURL, returnOrigin string) (string, error) {
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
 	redirectURL = strings.TrimSpace(redirectURL)
+	returnOrigin = strings.TrimSpace(returnOrigin)
 
 	m.mu.RLock()
 	if clientID == "" {
@@ -154,7 +168,7 @@ func (m *Manager) StartOAuthFlow(clientID, clientSecret, redirectURL string) (st
 		return "", errors.New("client_id is required")
 	}
 	if redirectURL == "" {
-		redirectURL = "http://127.0.0.1:8080/callback"
+		redirectURL = DefaultHTTPSCallbackURL
 	}
 
 	stateBytes := make([]byte, 16)
@@ -162,6 +176,9 @@ func (m *Manager) StartOAuthFlow(clientID, clientSecret, redirectURL string) (st
 		return "", fmt.Errorf("generate oauth state: %w", err)
 	}
 	state := hex.EncodeToString(stateBytes)
+	if normalizedOrigin := sanitizeOrigin(returnOrigin); normalizedOrigin != "" {
+		state = state + "." + base64.RawURLEncoding.EncodeToString([]byte(normalizedOrigin))
+	}
 	verifier := oauth2.GenerateVerifier()
 
 	oauthCfg := &oauth2.Config{
@@ -201,6 +218,20 @@ func (m *Manager) StartOAuthFlow(clientID, clientSecret, redirectURL string) (st
 		oauth2.S256ChallengeOption(verifier),
 	)
 	return authURL, nil
+}
+
+func sanitizeOrigin(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // HandleCallback completes the Spotify OAuth2 redirect callback when the browser reaches /callback directly.

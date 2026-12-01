@@ -18,15 +18,17 @@
   let lastAuthKey = "";
   let lastRenderedLibraryURI = "";
 
-  // Pre-fill a Spotify-compliant Redirect URI:
-  // Spotify allows https:// anywhere, and http:// ONLY on explicit loopback literal 127.0.0.1.
+  const DEFAULT_HTTPS_CALLBACK = "https://avivklas.github.io/rakdan-automati/callback.html";
+
+  // Pre-fill a Spotify-compliant HTTPS Redirect URI:
+  // Uses the trusted GitHub Pages HTTPS relay on HTTP LAN setups (auto-bounces back to this Pi),
+  // or the Pi's own https://<host>/callback when built-in TLS is enabled.
   const redirectInput = $("input-redirect-uri");
   if (redirectInput) {
     if (window.location.protocol === "https:") {
       redirectInput.value = `${window.location.origin}/callback`;
     } else {
-      const port = window.location.port || "8080";
-      redirectInput.value = `http://127.0.0.1:${port}/callback`;
+      redirectInput.value = DEFAULT_HTTPS_CALLBACK;
     }
   }
 
@@ -465,17 +467,20 @@
         client_id: $("input-client-id").value.trim(),
         client_secret: $("input-client-secret").value.trim(),
         redirect_url: redirectUri,
+        return_origin: window.location.origin,
       });
       if (data.auth_url) {
-        const directSameOrigin = redirectUri.startsWith(window.location.origin);
-        if (directSameOrigin) {
+        const autoReturn =
+          redirectUri.startsWith(window.location.origin) ||
+          redirectUri === DEFAULT_HTTPS_CALLBACK;
+        if (autoReturn) {
           setFeedback(fb, "Redirecting to Spotify login...", "ok");
           window.location.href = data.auth_url;
         } else {
           window.open(data.auth_url, "_blank", "noopener");
           setFeedback(
             fb,
-            "Spotify login opened in a new tab. After approving, copy the 127.0.0.1 callback URL from that tab's address bar and paste it into Step 2 below.",
+            "Spotify login opened in a new tab. After approving, copy the redirected callback URL and paste it below.",
             "ok"
           );
         }

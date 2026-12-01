@@ -106,6 +106,7 @@ type spotifyAuthRequest struct {
 	ClientID     string `json:"client_id"`
 	ClientSecret string `json:"client_secret"`
 	RedirectURL  string `json:"redirect_url"`
+	ReturnOrigin string `json:"return_origin"`
 	CallbackURL  string `json:"callback_url"`
 	Code         string `json:"code"`
 	AccessToken  string `json:"access_token"`
@@ -177,16 +178,20 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 			if r.TLS != nil {
 				redirectURL = fmt.Sprintf("https://%s/callback", r.Host)
 			} else {
-				// Spotify's 2025+ policy prohibits plain http:// on LAN IPs and "localhost";
-				// explicit loopback IP literal http://127.0.0.1:<port>/callback is officially allowed.
-				port := "8080"
-				if idx := strings.LastIndex(r.Host, ":"); idx != -1 && idx+1 < len(r.Host) {
-					port = r.Host[idx+1:]
-				}
-				redirectURL = fmt.Sprintf("http://127.0.0.1:%s/callback", port)
+				// Use trusted static GitHub Pages HTTPS callback relay by default so Spotify
+				// always sees a valid https:// redirect URI without requiring TLS on the Pi.
+				redirectURL = spotifyclient.DefaultHTTPSCallbackURL
 			}
 		}
-		authURL, err := s.spotify.StartOAuthFlow(req.ClientID, req.ClientSecret, redirectURL)
+		returnOrigin := strings.TrimSpace(req.ReturnOrigin)
+		if returnOrigin == "" && r.Host != "" {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			returnOrigin = fmt.Sprintf("%s://%s", scheme, r.Host)
+		}
+		authURL, err := s.spotify.StartOAuthFlowWithReturn(req.ClientID, req.ClientSecret, redirectURL, returnOrigin)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
