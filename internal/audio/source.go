@@ -48,10 +48,10 @@ func (s *LibrespotCaptureSource) FetchPCM(ctx context.Context, track dj.Playlist
 		ch = DefaultChannels
 	}
 	dur := track.Duration
-	if dur <= 0 || dur > 4*time.Minute {
+	if dur <= 0 || dur > 15*time.Minute {
 		dur = s.CaptureDuration
 		if dur <= 0 {
-			dur = 45 * time.Second
+			dur = 3 * time.Minute
 		}
 	}
 	targetBytes := int(dur.Seconds() * float64(sr*ch*2))

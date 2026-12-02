@@ -638,6 +638,12 @@ func (m *AudioMixer) handleDeckEOFLocked(id dj.DeckID) {
 	}
 }
 
+func (m *AudioMixer) isIdle() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.paused || (!m.deckA.playing && !m.deckB.playing && m.transition == nil)
+}
+
 // Run executes the real-time AudioMixer loop until ctx is canceled.
 func (m *AudioMixer) Run(ctx context.Context) {
 	defer func() {
@@ -646,11 +652,36 @@ func (m *AudioMixer) Run(ctx context.Context) {
 		}
 	}()
 
+	type releasable interface {
+		Release()
+	}
+
+	released := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+			if m.isIdle() {
+				if !released && m.sink != nil {
+					if r, ok := m.sink.(releasable); ok {
+						r.Release()
+					}
+					released = true
+				}
+				m.mu.Lock()
+				m.deckA.liveRMS *= 0.8
+				m.deckB.liveRMS *= 0.8
+				m.masterRMS *= 0.8
+				m.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(25 * time.Millisecond):
+				}
+				continue
+			}
+			released = false
 			block := m.RenderBlock(mixerBlockFrames)
 			if m.sink != nil {
 				_ = m.sink.WriteFrames(block)

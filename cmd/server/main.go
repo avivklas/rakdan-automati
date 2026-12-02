@@ -98,6 +98,8 @@ func main() {
 	mixerAdapter := audio.NewMixerAdapter(ctx, mixer)
 	analysisAdapter := audio.NewAnalysisAdapter(worker)
 	controller := dj.NewController(mixerAdapter, analysisAdapter, spotifyMgr)
+	preferLocalSource := *localAudioDir != "" || *librespotPipe != "" || *alsaLoopback != ""
+	controller.SetSpotifyPlayer(spotifyMgr, preferLocalSource)
 
 	go worker.Run(ctx)
 	go mixer.Run(ctx)

@@ -185,19 +185,29 @@ func (a *ALSAOutput) WriteFrames(interleaved []float32) error {
 	return nil
 }
 
-func (a *ALSAOutput) Close() error {
+// Release closes any running aplay child process immediately so other services
+// (such as Raspotify/librespot) can claim the Raspberry Pi ALSA speakers cleanly
+// while the local DSP mixer is idle or stopped.
+func (a *ALSAOutput) Release() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.started {
-		return nil
+		return
 	}
 	a.started = false
 	if a.stdin != nil {
 		_ = a.stdin.Close()
+		a.stdin = nil
 	}
 	if a.cmd != nil {
-		return a.cmd.Wait()
+		_ = a.cmd.Wait()
+		a.cmd = nil
 	}
+	a.nextRetryAt = time.Time{}
+}
+
+func (a *ALSAOutput) Close() error {
+	a.Release()
 	return nil
 }
 
@@ -327,6 +337,15 @@ func (t *TeeSink) WriteFrames(interleaved []float32) error {
 		return t.Primary.WriteFrames(interleaved)
 	}
 	return nil
+}
+
+// Release forwards idle release to Primary when supported (e.g. ALSAOutput).
+func (t *TeeSink) Release() {
+	if t.Primary != nil {
+		if r, ok := t.Primary.(interface{ Release() }); ok {
+			r.Release()
+		}
+	}
 }
 
 func (t *TeeSink) Close() error {

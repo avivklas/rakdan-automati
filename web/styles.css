@@ -829,6 +829,59 @@ body {
   background: #14171c;
 }
 
+/* Spotify Connect Speaker Selector Row */
+.speaker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  flex-wrap: wrap;
+}
+
+.backend-badge {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(232, 155, 60, 0.14);
+  color: var(--deck-a);
+  border: 1px solid rgba(232, 155, 60, 0.35);
+  white-space: nowrap;
+}
+
+.backend-badge.spotify {
+  background: rgba(56, 178, 114, 0.16);
+  color: #5ce09a;
+  border-color: rgba(56, 178, 114, 0.45);
+}
+
+.device-select {
+  flex: 1;
+  min-width: 180px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 0.82rem;
+  font-family: inherit;
+  outline: none;
+}
+
+.device-select:focus {
+  border-color: var(--deck-b);
+}
+
+.btn-refresh-dev {
+  padding: 6px 10px;
+  font-size: 0.76rem;
+  flex-shrink: 0;
+}
+
 /* Master Volume Bar */
 .volume-row {
   display: flex;
@@ -1277,6 +1330,13 @@ body {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   font-size: 0.84rem;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.queue-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
 }
 
 .queue-item.is-deck-a {

@@ -75,10 +75,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/auth/spotify", s.handleSpotifyAuth)
 	s.mux.HandleFunc("/api/auth/spotify/logout", s.handleSpotifyLogout)
 
-	// Engine status & playlist management.
+	// Engine status, Spotify Connect speakers & playlist management.
 	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/spotify/devices", s.handleListDevices)
+	s.mux.HandleFunc("/api/spotify/device", s.handleSelectDevice)
 	s.mux.HandleFunc("/api/playlists", s.handleListPlaylists)
 	s.mux.HandleFunc("/api/playlist/load", s.handleLoadPlaylist)
+	s.mux.HandleFunc("/api/playlist/play-track", s.handlePlayTrack)
 	s.mux.HandleFunc("/api/mode", s.handleSetMode)
 
 	// Immediate DJ transport controls.
@@ -261,6 +264,97 @@ func (s *Server) handleListPlaylists(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	snap := s.controller.Snapshot()
+	devices, err := s.spotify.ListDevices(ctx)
+	if err != nil {
+		if errors.Is(err, spotifyclient.ErrUserAuthRequired) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"devices":            []dj.SpotifyDevice{},
+				"requires_user_auth": true,
+				"active_device_id":   snap.ActiveDeviceID,
+				"playback_backend":   snap.PlaybackBackend,
+			})
+			return
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"devices":            devices,
+		"requires_user_auth": false,
+		"active_device_id":   snap.ActiveDeviceID,
+		"active_device_name": snap.ActiveDeviceName,
+		"playback_backend":   snap.PlaybackBackend,
+	})
+}
+
+type selectDeviceRequest struct {
+	DeviceID   string `json:"device_id"`
+	DeviceName string `json:"device_name"`
+}
+
+func (s *Server) handleSelectDevice(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req selectDeviceRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(req.DeviceID) == "" {
+		writeError(w, http.StatusBadRequest, "device_id is required")
+		return
+	}
+	if err := s.controller.SendCommand(r.Context(), dj.Command{
+		Type:       dj.CmdSelectDevice,
+		DeviceID:   req.DeviceID,
+		DeviceName: req.DeviceName,
+	}); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	snap := s.controller.Snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "ok",
+		"active_device_id":   snap.ActiveDeviceID,
+		"active_device_name": snap.ActiveDeviceName,
+	})
+}
+
+type playTrackRequest struct {
+	Index int `json:"index"`
+}
+
+func (s *Server) handlePlayTrack(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req playTrackRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if err := s.controller.SendCommand(r.Context(), dj.Command{
+		Type:       dj.CmdPlayTrack,
+		TrackIndex: req.Index,
+	}); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "index": req.Index})
+}
+
 type loadPlaylistRequest struct {
 	URI  string `json:"uri"`
 	Mode string `json:"mode"`
@@ -316,11 +410,14 @@ func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
+	snap := s.controller.Snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":        "loaded",
-		"playlist_name": name,
-		"track_count":   len(tracks),
-		"mode":          mode,
+		"status":             "loaded",
+		"playlist_name":      name,
+		"track_count":        len(tracks),
+		"mode":               mode,
+		"playback_backend":   snap.PlaybackBackend,
+		"active_device_name": snap.ActiveDeviceName,
 	})
 }
 

@@ -149,25 +149,61 @@ type AuthStatus struct {
 	TokenExpiry    string `json:"token_expiry,omitempty"`
 }
 
+// PlaybackBackend identifies whether audio is playing via the local dual-deck DSP mixer
+// or natively at full length via Spotify Connect (e.g. Raspotify/librespot on the Pi).
+type PlaybackBackend string
+
+const (
+	BackendLocalMixer     PlaybackBackend = "local_mixer"
+	BackendSpotifyConnect PlaybackBackend = "spotify_connect"
+)
+
+// SpotifyDevice describes an available Spotify Connect playback speaker/client.
+type SpotifyDevice struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Type           string `json:"type"`
+	IsActive       bool   `json:"is_active"`
+	IsRestricted   bool   `json:"is_restricted"`
+	VolumePercent  int    `json:"volume_percent"`
+	SupportsVolume bool   `json:"supports_volume"`
+}
+
+// SpotifyPlaybackState is a live snapshot polled from GET /v1/me/player.
+type SpotifyPlaybackState struct {
+	IsPlaying    bool
+	ProgressMS   int
+	DurationMS   int
+	TrackID      string
+	TrackURI     string
+	TrackTitle   string
+	TrackArtist  string
+	Device       *SpotifyDevice
+	ShuffleState bool
+}
+
 // TelemetrySnapshot is pushed over WebSocket to all connected Web Remote clients.
 type TelemetrySnapshot struct {
-	Timestamp     time.Time       `json:"timestamp"`
-	State         EngineState     `json:"state"`
-	ActiveDeck    DeckID          `json:"active_deck"`
-	Crossfader    float64         `json:"crossfader"` // 0.0 = full Deck A, 1.0 = full Deck B
-	MixProgress   float64         `json:"mix_progress"`
-	PlaybackMode  PlaybackMode    `json:"playback_mode"`
-	PlaylistName  string          `json:"playlist_name"`
-	PlaylistURI   string          `json:"playlist_uri"`
-	DeckA         DeckSnapshot    `json:"deck_a"`
-	DeckB         DeckSnapshot    `json:"deck_b"`
-	CurrentPlan   *MixPlan        `json:"current_plan,omitempty"`
-	Queue         []PlaylistTrack `json:"queue"`
-	MasterRMS     float64         `json:"master_rms"`
-	MasterVolume  float64         `json:"master_volume"`
-	Muted         bool            `json:"muted"`
-	Auth          AuthStatus      `json:"auth"`
-	StatusMessage string          `json:"status_message,omitempty"`
+	Timestamp        time.Time       `json:"timestamp"`
+	State            EngineState     `json:"state"`
+	PlaybackBackend  PlaybackBackend `json:"playback_backend"`
+	ActiveDeviceID   string          `json:"active_device_id,omitempty"`
+	ActiveDeviceName string          `json:"active_device_name,omitempty"`
+	ActiveDeck       DeckID          `json:"active_deck"`
+	Crossfader       float64         `json:"crossfader"` // 0.0 = full Deck A, 1.0 = full Deck B
+	MixProgress      float64         `json:"mix_progress"`
+	PlaybackMode     PlaybackMode    `json:"playback_mode"`
+	PlaylistName     string          `json:"playlist_name"`
+	PlaylistURI      string          `json:"playlist_uri"`
+	DeckA            DeckSnapshot    `json:"deck_a"`
+	DeckB            DeckSnapshot    `json:"deck_b"`
+	CurrentPlan      *MixPlan        `json:"current_plan,omitempty"`
+	Queue            []PlaylistTrack `json:"queue"`
+	MasterRMS        float64         `json:"master_rms"`
+	MasterVolume     float64         `json:"master_volume"`
+	Muted            bool            `json:"muted"`
+	Auth             AuthStatus      `json:"auth"`
+	StatusMessage    string          `json:"status_message,omitempty"`
 }
 
 // CommandType enumerates actions sent into DJController via its command channel.
@@ -182,6 +218,8 @@ const (
 	CmdSetMode      CommandType = "set_mode"
 	CmdSetVolume    CommandType = "set_volume"
 	CmdStop         CommandType = "stop"
+	CmdSelectDevice CommandType = "select_device"
+	CmdPlayTrack    CommandType = "play_track"
 )
 
 // Command is sent over the command channel to mutate DJController state safely.
@@ -193,5 +231,8 @@ type Command struct {
 	Mode         PlaybackMode
 	Volume       *float64
 	Muted        *bool
+	DeviceID     string
+	DeviceName   string
+	TrackIndex   int
 	Reply        chan error
 }

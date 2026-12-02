@@ -11,6 +11,7 @@ set -euo pipefail
 # Options (pass after `-s --`):
 #   --demo            Start automatically in Demo Party Set mode on boot
 #   --tls             Enable built-in HTTPS (auto-generated self-signed TLS cert on :8443)
+#   --no-raspotify    Skip automatic Raspotify (Spotify Connect speaker) installation
 #   --version vX.Y.Z  Install a specific release tag instead of latest
 #   --uninstall       Stop, disable, and remove the service & binary
 
@@ -18,6 +19,7 @@ REPO="${RAKDAN_REPO:-avivklas/rakdan-automati}"
 VERSION="${RAKDAN_VERSION:-latest}"
 DEMO_MODE="${RAKDAN_DEMO:-false}"
 TLS_MODE="${RAKDAN_TLS:-false}"
+INSTALL_RASPOTIFY="${RAKDAN_INSTALL_RASPOTIFY:-true}"
 UNINSTALL="false"
 
 INSTALL_BIN="/usr/local/bin/rakdan-automati"
@@ -42,6 +44,10 @@ while [[ $# -gt 0 ]]; do
       TLS_MODE="true"
       shift
       ;;
+    --no-raspotify)
+      INSTALL_RASPOTIFY="false"
+      shift
+      ;;
     --version)
       [[ $# -ge 2 ]] || err "--version requires an argument (e.g. v0.1.0)"
       VERSION="$2"
@@ -57,7 +63,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -232,6 +238,42 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
 
+# Optional: Install Raspotify (librespot) so the Raspberry Pi acts as a native
+# Spotify Connect speaker ('Rakdan Automati') for real full-length Spotify Premium playback.
+RASPOTIFY_STATUS="skipped"
+if [[ "${INSTALL_RASPOTIFY}" == "true" ]]; then
+  ARCH_NOW="$(uname -m)"
+  if command -v apt-get >/dev/null 2>&1 && [[ "${ARCH_NOW}" =~ ^(aarch64|arm64|armv7l|armv7.*|x86_64|amd64)$ ]]; then
+    if ! command -v librespot >/dev/null 2>&1 && ! dpkg -s raspotify >/dev/null 2>&1; then
+      log "Installing Raspotify (Spotify Connect speaker for full-length Spotify Premium audio)..."
+      if curl -sL https://dtcooper.github.io/raspotify/install.sh | sh; then
+        RASPOTIFY_STATUS="installed"
+      else
+        warn "Raspotify installation did not complete (continuing — you can still cast to any Spotify Connect speaker)."
+        RASPOTIFY_STATUS="failed"
+      fi
+    else
+      RASPOTIFY_STATUS="already_installed"
+    fi
+
+    if [[ -f /etc/raspotify/conf ]] && ! grep -q '^LIBRESPOT_NAME=' /etc/raspotify/conf 2>/dev/null; then
+      log "Configuring Raspotify speaker name as 'Rakdan Automati' (320 kbps)..."
+      cat >> /etc/raspotify/conf <<'RCONF'
+
+# Configured by Rakdan Automati
+LIBRESPOT_NAME="Rakdan Automati"
+LIBRESPOT_BITRATE="320"
+LIBRESPOT_INITIAL_VOLUME="85"
+RCONF
+      systemctl enable raspotify >/dev/null 2>&1 || true
+      systemctl restart raspotify >/dev/null 2>&1 || true
+    elif systemctl list-unit-files raspotify.service >/dev/null 2>&1; then
+      systemctl enable raspotify >/dev/null 2>&1 || true
+      systemctl start raspotify >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
 log "Enabling and starting ${SERVICE_NAME}..."
 systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}"
@@ -246,6 +288,9 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
   echo ""
   echo "  Web Remote UI : ${URL_SCHEME}://${PI_IP}:${URL_PORT}"
   echo "  Config File   : ${ENV_FILE}"
+  if [[ "${RASPOTIFY_STATUS}" == "installed" || "${RASPOTIFY_STATUS}" == "already_installed" ]]; then
+    echo "  Spotify Speaker: Rakdan Automati (Raspotify active — select it once in your Spotify app on the same Wi-Fi)"
+  fi
   echo "  View Logs     : sudo journalctl -u ${SERVICE_NAME} -f"
   echo "  Restart       : sudo systemctl restart ${SERVICE_NAME}"
   echo "  Uninstall     : curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sudo bash -s -- --uninstall"

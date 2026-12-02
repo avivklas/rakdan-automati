@@ -206,13 +206,19 @@
     ctx.restore();
   }
 
-  function renderDeck(prefix, deck, isActive, plan, accentHex) {
+  function renderDeck(prefix, deck, isActive, plan, accentHex, isSpotifyConnect) {
     const card = $(`deck-${prefix}-card`);
     card.classList.toggle("is-live", Boolean(deck.playing));
 
     const roleEl = $(`deck-${prefix}-role`);
     if (deck.analyzing) {
       roleEl.textContent = "ANALYZING";
+    } else if (isSpotifyConnect) {
+      if (prefix === "a") {
+        roleEl.textContent = deck.playing ? "ON AIR · SPOTIFY" : deck.track ? "PAUSED" : "STANDBY";
+      } else {
+        roleEl.textContent = deck.track ? "UP NEXT" : "STANDBY";
+      }
     } else if (deck.playing && isActive) {
       roleEl.textContent = "ON AIR";
     } else if (deck.playing) {
@@ -230,7 +236,7 @@
     $(`deck-${prefix}-title`).textContent = track ? track.title : "No Track Loaded";
     $(`deck-${prefix}-artist`).textContent = track
       ? track.artist
-      : prefix === "a" ? "Load a playlist or Demo Party Set" : "Standby deck pre-fetches next track";
+      : prefix === "a" ? "Load a playlist or Demo Party Set" : "Standby deck shows upcoming track";
     $(`deck-${prefix}-key`).textContent = track && track.key ? track.key : "--";
     $(`deck-${prefix}-bpm`).textContent = deck.effective_bpm > 0 ? deck.effective_bpm.toFixed(1) : "---.-";
 
@@ -240,9 +246,15 @@
 
     $(`deck-${prefix}-pos`).textContent = formatTime(deck.position);
     $(`deck-${prefix}-dur`).textContent = formatTime(deck.duration);
-    $(`deck-${prefix}-cues`).textContent = track
-      ? `CUE IN ${formatTime(track.optimal_cue_in)} · OUT ${formatTime(track.optimal_cue_out)}`
-      : "CUE IN -- · OUT --";
+    if (isSpotifyConnect) {
+      $(`deck-${prefix}-cues`).textContent = track
+        ? (prefix === "a" ? "FULL SONG · SPOTIFY CONNECT" : "QUEUED NEXT · FULL SONG")
+        : "SPOTIFY CONNECT";
+    } else {
+      $(`deck-${prefix}-cues`).textContent = track
+        ? `CUE IN ${formatTime(track.optimal_cue_in)} · OUT ${formatTime(track.optimal_cue_out)}`
+        : "CUE IN -- · OUT --";
+    }
 
     // 3-Band EQ Bars
     const eq = deck.eq || { low: 1, mid: 1, high: 1 };
@@ -254,9 +266,10 @@
     const vuPct = Math.min(100, Math.round((deck.live_rms || 0) * 260));
     $(`deck-${prefix}-vu`).style.width = `${vuPct}%`;
 
-    drawEnergyCanvas($(`canvas-deck-${prefix}`), deck, plan, accentHex);
+    drawEnergyCanvas($(`canvas-deck-${prefix}`), deck, isSpotifyConnect ? null : plan, accentHex);
   }
 
+  let lastQueueRenderKey = "";
   function renderQueue(snap) {
     const list = $("queue-list");
     const queue = snap.queue || [];
@@ -264,32 +277,43 @@
     $("queue-count").textContent = `${queue.length} track${queue.length === 1 ? "" : "s"}`;
 
     if (queue.length === 0) {
-      list.innerHTML = `<div class="queue-empty">No tracks queued yet. Load a Spotify playlist or tap <strong>Demo Party Set</strong> to start the autonomous DJ.</div>`;
+      if (lastQueueRenderKey !== "__empty__") {
+        lastQueueRenderKey = "__empty__";
+        list.innerHTML = `<div class="queue-empty">No tracks queued yet. Load a Spotify playlist or tap <strong>Demo Party Set</strong> to start the autonomous DJ.</div>`;
+      }
       return;
     }
 
     const deckAID = snap.deck_a && snap.deck_a.track ? snap.deck_a.track.id : "";
     const deckBID = snap.deck_b && snap.deck_b.track ? snap.deck_b.track.id : "";
+    const isSpotify = snap.playback_backend === "spotify_connect";
+    const key = `${snap.playlist_uri || ""}|${queue.length}|${deckAID}:${Boolean(snap.deck_a && snap.deck_a.playing)}|${deckBID}:${Boolean(snap.deck_b && snap.deck_b.playing)}|${isSpotify}|${queue.map((t) => (t.played ? "1" : "0") + (t.bpm || 0)).join(",")}`;
+    if (key === lastQueueRenderKey) return;
+    lastQueueRenderKey = key;
 
     list.innerHTML = queue.map((t, idx) => {
       let cls = "queue-item";
       let badge = t.played ? "PLAYED" : "QUEUED";
       if (t.id === deckAID) {
         cls += " is-deck-a";
-        badge = snap.deck_a.playing ? "LIVE · A" : "CUED · A";
+        badge = isSpotify
+          ? (snap.deck_a.playing ? "PLAYING" : "PAUSED")
+          : (snap.deck_a.playing ? "LIVE · A" : "CUED · A");
       } else if (t.id === deckBID) {
         cls += " is-deck-b";
-        badge = snap.deck_b.playing ? "LIVE · B" : "CUED · B";
+        badge = isSpotify
+          ? "UP NEXT"
+          : (snap.deck_b.playing ? "LIVE · B" : "CUED · B");
       } else if (t.played) {
         cls += " is-played";
       }
 
-      const bpmText = t.bpm > 0 ? `${t.bpm.toFixed(1)} BPM` : "-- BPM";
-      const keyText = t.key || "--";
+      const bpmText = t.bpm > 0 ? `${t.bpm.toFixed(1)} BPM` : (isSpotify ? "FULL" : "-- BPM");
+      const keyText = t.key || (isSpotify ? "SPOTIFY" : "--");
       const durText = formatTime(t.duration);
 
       return `
-        <div class="${cls}">
+        <div class="${cls}" data-idx="${idx}" title="Click to play ${escapeHTML(t.title)}">
           <span class="q-idx mono">${String(idx + 1).padStart(2, "0")}</span>
           <div>
             <div class="q-title">${escapeHTML(t.title)}</div>
@@ -301,6 +325,18 @@
         </div>
       `;
     }).join("");
+
+    list.querySelectorAll(".queue-item[data-idx]").forEach((row) => {
+      row.addEventListener("click", async () => {
+        const idx = Number(row.dataset.idx);
+        try {
+          await postJSON("/api/playlist/play-track", { index: idx });
+        } catch (err) {
+          setPlaylistFeedback(err.message, "error");
+          showNotice(err.message, 6000);
+        }
+      });
+    });
   }
 
   function escapeHTML(str) {
@@ -376,6 +412,7 @@
         $("library-browser").classList.remove("hidden");
         $("btn-toggle-library").setAttribute("aria-expanded", "true");
         loadUserPlaylists();
+        loadSpotifyDevices();
       } else if (!$("library-browser").classList.contains("hidden")) {
         loadUserPlaylists();
       }
@@ -384,9 +421,25 @@
       renderLibraryGrid();
     }
 
+    const isSpotifyConnect = snap.playback_backend === "spotify_connect";
+    const badgeEl = $("backend-badge");
+    if (badgeEl) {
+      badgeEl.textContent = isSpotifyConnect ? "SPOTIFY CONNECT · FULL SONGS" : "LOCAL DSP MIXER";
+      badgeEl.classList.toggle("spotify", isSpotifyConnect);
+    }
+    if (snap.active_device_id) {
+      const sel = $("select-spotify-device");
+      if (sel && sel.value !== snap.active_device_id) {
+        const hasOpt = Array.from(sel.options).some((o) => o.value === snap.active_device_id);
+        if (hasOpt) {
+          sel.value = snap.active_device_id;
+        }
+      }
+    }
+
     // Decks
-    renderDeck("a", snap.deck_a || {}, snap.active_deck === "A", snap.current_plan, "#e89b3c");
-    renderDeck("b", snap.deck_b || {}, snap.active_deck === "B", snap.current_plan, "#2fb4b8");
+    renderDeck("a", snap.deck_a || {}, snap.active_deck === "A", snap.current_plan, "#e89b3c", isSpotifyConnect);
+    renderDeck("b", snap.deck_b || {}, snap.active_deck === "B", snap.current_plan, "#2fb4b8", isSpotifyConnect);
 
     // Crossfader thumb (inset 18px on each side of rail)
     const xf = Math.min(1, Math.max(0, snap.crossfader || 0));
@@ -399,7 +452,10 @@
 
     // MixPlan summary
     const plan = snap.current_plan;
-    if (snap.state === "mixing" && plan) {
+    if (isSpotifyConnect) {
+      const devName = snap.active_device_name || "Spotify Connect";
+      $("mix-plan-summary").textContent = `FULL-LENGTH AUDIO ON ${devName.toUpperCase()}`;
+    } else if (snap.state === "mixing" && plan) {
       const pct = Math.round((snap.mix_progress || 0) * 100);
       $("mix-plan-summary").textContent = `MIXING ${pct}% · ${plan.transition_bars} BARS · BASS SWAP @ 50%`;
     } else if (plan) {
@@ -672,6 +728,76 @@
     el.className = "playlist-feedback" + (kind ? ` ${kind}` : "");
   }
 
+  // --- Spotify Connect Speaker Picker ---
+  async function loadSpotifyDevices() {
+    const sel = $("select-spotify-device");
+    if (!sel) return;
+    try {
+      const res = await fetch("/api/spotify/devices");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load speakers (${res.status})`);
+      }
+      if (data.requires_user_auth) {
+        sel.innerHTML = `<option value="">Sign in with Spotify OAuth to choose a speaker</option>`;
+        return;
+      }
+      const devices = Array.isArray(data.devices) ? data.devices : [];
+      if (devices.length === 0) {
+        sel.innerHTML = `<option value="">No Spotify Connect speakers active — open Spotify on your phone &amp; select Pi</option>`;
+        return;
+      }
+      const activeID = data.active_device_id || (lastSnapshot && lastSnapshot.active_device_id) || "";
+      sel.innerHTML = devices
+        .map((d) => {
+          const activeTag = d.is_active ? " ●" : "";
+          const label = `${d.name} (${d.type || "Speaker"})${activeTag}`;
+          return `<option value="${escapeHTML(d.id)}" data-name="${escapeHTML(d.name)}">${escapeHTML(label)}</option>`;
+        })
+        .join("");
+
+      const match =
+        devices.find((d) => d.id === activeID) ||
+        devices.find((d) => /rakdan|raspotify|librespot|raspberry/i.test(d.name || "")) ||
+        devices.find((d) => d.is_active) ||
+        devices[0];
+      if (match) {
+        sel.value = match.id;
+      }
+    } catch (err) {
+      sel.innerHTML = `<option value="">Speaker lookup error: ${escapeHTML(err.message)}</option>`;
+    }
+  }
+
+  const deviceSelect = $("select-spotify-device");
+  if (deviceSelect) {
+    deviceSelect.addEventListener("change", async () => {
+      const id = deviceSelect.value;
+      if (!id) return;
+      const opt = deviceSelect.selectedOptions && deviceSelect.selectedOptions[0];
+      const name = (opt && opt.dataset.name) || opt.textContent || "";
+      try {
+        await postJSON("/api/spotify/device", { device_id: id, device_name: name });
+        setPlaylistFeedback(`Selected speaker: ${name}`, "ok");
+      } catch (err) {
+        setPlaylistFeedback(err.message, "error");
+        showNotice(err.message, 6000);
+      }
+    });
+  }
+
+  const refreshDevicesBtn = $("btn-refresh-devices");
+  if (refreshDevicesBtn) {
+    refreshDevicesBtn.addEventListener("click", async () => {
+      refreshDevicesBtn.disabled = true;
+      try {
+        await loadSpotifyDevices();
+      } finally {
+        refreshDevicesBtn.disabled = false;
+      }
+    });
+  }
+
   async function triggerLoadPlaylist(uri, displayName, cardEl) {
     const label = displayName || uri;
     setPlaylistFeedback(`Loading "${label}"...`, "");
@@ -681,7 +807,13 @@
       const data = await postJSON("/api/playlist/load", { uri, mode: currentMode });
       const count = data.track_count || 0;
       const loadedName = data.playlist_name || label;
-      setPlaylistFeedback(`Loaded "${loadedName}" (${count} tracks) — analyzing & starting Deck A...`, "ok");
+      if (data.playback_backend === "spotify_connect") {
+        const dev = data.active_device_name || "Spotify Connect";
+        setPlaylistFeedback(`Playing full songs from "${loadedName}" (${count} tracks) on ${dev}`, "ok");
+        loadSpotifyDevices();
+      } else {
+        setPlaylistFeedback(`Loaded "${loadedName}" (${count} tracks) — analyzing & starting Deck A...`, "ok");
+      }
       clientNoticeUntil = 0;
     } catch (err) {
       setPlaylistFeedback(err.message, "error");
