@@ -2,6 +2,7 @@ package audio
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -301,34 +302,178 @@ func (s *LinuxSystemVolume) discoverLocked(ctx context.Context) {
 }
 
 var (
-	reSimpleControl = regexp.MustCompile(`Simple mixer control '([^']+)'`)
-	rePercent       = regexp.MustCompile(`\[(\d{1,3})%\]`)
-	reSwitch        = regexp.MustCompile(`\[(on|off)\]`)
-	reCardIndex     = regexp.MustCompile(`(?m)^\s*(\d+)\s+\[`)
-	reWpctlVol      = regexp.MustCompile(`Volume:\s*([0-9]+(?:\.[0-9]+)?)`)
-	rePactlPct      = regexp.MustCompile(`(\d{1,3})%`)
+	reSimpleControl  = regexp.MustCompile(`Simple mixer control '([^']+)'`)
+	rePercent        = regexp.MustCompile(`\[(\d{1,3})%\]`)
+	reSwitch         = regexp.MustCompile(`\[(on|off)\]`)
+	reCardLine       = regexp.MustCompile(`(?m)^\s*(\d+)\s+\[([^\]]+)\]\s*:(.*)$`)
+	reAsoundCard     = regexp.MustCompile(`(?m)(?:defaults\.(?:ctl|pcm)\.card|^\s*card)\s+"?([A-Za-z0-9_.-]+)"?|(?:plug)?hw:([A-Za-z0-9_.-]+)`)
+	rePlaybackLimits = regexp.MustCompile(`Limits:\s*Playback\s+(-?\d+)\s*-\s*(-?\d+)`)
+	reWpctlVol       = regexp.MustCompile(`Volume:\s*([0-9]+(?:\.[0-9]+)?)`)
+	rePactlPct       = regexp.MustCompile(`(\d{1,3})%`)
 )
 
-func (s *LinuxSystemVolume) discoverALSALocked(ctx context.Context) bool {
-	// Candidate ALSA cards: explicit preference first, else default ("") then discovered /proc/asound/cards.
-	var cards []string
-	if s.prefCard != "" {
-		cards = []string{s.prefCard}
-	} else {
-		cards = append(cards, "")
-		if data, err := s.readFile("/proc/asound/cards"); err == nil {
-			matches := reCardIndex.FindAllStringSubmatch(string(data), -1)
-			for _, m := range matches {
-				if len(m) >= 2 {
-					cards = append(cards, m[1])
-				}
+type alsaCardInfo struct {
+	Index string
+	Short string
+	Desc  string
+}
+
+type volumioALSAConfig struct {
+	OutputDevice struct {
+		Value string `json:"value"`
+	} `json:"outputdevice"`
+	Mixer struct {
+		Value string `json:"value"`
+	} `json:"mixer"`
+	MixerType struct {
+		Value string `json:"value"`
+	} `json:"mixer_type"`
+}
+
+func (s *LinuxSystemVolume) readVolumioALSAConfig() (card string, mixer string) {
+	data, err := s.readFile("/data/configuration/audio_interface/alsa_controller/config.json")
+	if err != nil || len(data) == 0 {
+		return "", ""
+	}
+	var cfg volumioALSAConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return "", ""
+	}
+	card = strings.TrimSpace(cfg.OutputDevice.Value)
+	mixer = strings.TrimSpace(cfg.Mixer.Value)
+	if strings.EqualFold(strings.TrimSpace(cfg.MixerType.Value), "None") {
+		mixer = ""
+	}
+	return card, mixer
+}
+
+func (s *LinuxSystemVolume) readAsoundConfCard() string {
+	for _, path := range []string{"/etc/asound.conf"} {
+		data, err := s.readFile(path)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		if m := reAsoundCard.FindStringSubmatch(string(data)); len(m) >= 3 {
+			if m[1] != "" {
+				return m[1]
 			}
-		} else {
-			cards = append(cards, "0", "1", "2")
+			if m[2] != "" {
+				return m[2]
+			}
+		}
+	}
+	return ""
+}
+
+func resolveCardRef(ref string, parsedCards []alsaCardInfo) string {
+	ref = strings.TrimSpace(ref)
+	for _, pc := range parsedCards {
+		if pc.Index == ref || strings.EqualFold(pc.Short, ref) || strings.Contains(strings.ToLower(pc.Desc), strings.ToLower(ref)) {
+			return pc.Index
+		}
+	}
+	return ref
+}
+
+func parseProcAsoundCards(raw string) []alsaCardInfo {
+	matches := reCardLine.FindAllStringSubmatch(raw, -1)
+	cards := make([]alsaCardInfo, 0, len(matches))
+	for _, m := range matches {
+		if len(m) >= 4 {
+			cards = append(cards, alsaCardInfo{
+				Index: strings.TrimSpace(m[1]),
+				Short: strings.TrimSpace(m[2]),
+				Desc:  strings.TrimSpace(m[3]),
+			})
+		}
+	}
+	return cards
+}
+
+func isOnboardHDMI(c alsaCardInfo) bool {
+	s := strings.ToLower(c.Short + " " + c.Desc)
+	return strings.Contains(s, "vc4hdmi") || strings.Contains(s, "vc4-hdmi") || strings.Contains(s, "hdmi")
+}
+
+func isOnboardHeadphones(c alsaCardInfo) bool {
+	s := strings.ToLower(c.Short + " " + c.Desc)
+	return strings.Contains(s, "bcm2835") || strings.Contains(s, "headphone")
+}
+
+func isVirtualCard(c alsaCardInfo) bool {
+	s := strings.ToLower(c.Short + " " + c.Desc)
+	return strings.Contains(s, "loopback") || strings.Contains(s, "dummy")
+}
+
+func (s *LinuxSystemVolume) discoverALSALocked(ctx context.Context) bool {
+	var parsedCards []alsaCardInfo
+	if data, err := s.readFile("/proc/asound/cards"); err == nil {
+		parsedCards = parseProcAsoundCards(string(data))
+	}
+
+	var volCard, volMixer string
+	if s.prefCard == "" || s.prefControl == "" {
+		volCard, volMixer = s.readVolumioALSAConfig()
+	}
+
+	// Build prioritized, deduplicated ALSA card candidate list:
+	// 1. Explicit user flag/env override
+	// 2. Volumio active outputdevice config (if present)
+	// 3. /etc/asound.conf default card (if present)
+	// 4. Dedicated external HAT Amps / DACs / USB audio (e.g. HiFiBerry Amp/DAC+)
+	// 5. ALSA default ("") — catches SoftMaster / PipeWire / PulseAudio plugins
+	// 6. Onboard Raspberry Pi 3.5mm Headphones
+	// 7. Onboard HDMI
+	var cards []string
+	seen := make(map[string]bool)
+	addCard := func(c string) {
+		if !seen[c] {
+			seen[c] = true
+			cards = append(cards, c)
 		}
 	}
 
-	priorities := []string{"Master", "Headphone", "PCM", "Speaker", "Digital", "Line", "HDMI"}
+	if s.prefCard != "" {
+		addCard(resolveCardRef(s.prefCard, parsedCards))
+	} else {
+		if volCard != "" {
+			addCard(resolveCardRef(volCard, parsedCards))
+		}
+		if asoundCard := s.readAsoundConfCard(); asoundCard != "" {
+			addCard(resolveCardRef(asoundCard, parsedCards))
+		}
+
+		// Tier 1: External HAT Amps / DACs / USB audio (HiFiBerry, IQaudio, Allo, USB DAC, etc.)
+		for _, pc := range parsedCards {
+			if !isVirtualCard(pc) && !isOnboardHDMI(pc) && !isOnboardHeadphones(pc) {
+				addCard(pc.Index)
+			}
+		}
+		// Tier 2: ALSA default (softvol / SoftMaster / desktop plugin)
+		addCard("")
+		// Tier 3: Onboard 3.5mm Headphones
+		for _, pc := range parsedCards {
+			if isOnboardHeadphones(pc) {
+				addCard(pc.Index)
+			}
+		}
+		// Tier 4: Onboard HDMI
+		for _, pc := range parsedCards {
+			if isOnboardHDMI(pc) {
+				addCard(pc.Index)
+			}
+		}
+		if len(parsedCards) == 0 {
+			addCard("0")
+			addCard("1")
+			addCard("2")
+		}
+	}
+
+	priorities := []string{"Digital", "Master", "SoftMaster", "Speaker", "Headphone", "PCM", "Line", "HDMI"}
+	if volMixer != "" {
+		priorities = append([]string{volMixer}, priorities...)
+	}
 	if s.prefControl != "" {
 		priorities = append([]string{s.prefControl}, priorities...)
 	}
@@ -367,6 +512,17 @@ func (s *LinuxSystemVolume) discoverALSALocked(ctx context.Context) bool {
 			}
 			if strings.Contains(gout, "cvolume") && !strings.Contains(gout, "pvolume") {
 				continue
+			}
+			// Skip 1-bit pad/boost controls (e.g. HiFiBerry PCM5122 "Analogue" Limits: Playback 0 - 1)
+			// unless explicitly requested by the user.
+			if s.prefControl == "" {
+				if lim := rePlaybackLimits.FindStringSubmatch(gout); len(lim) == 3 {
+					lo, _ := strconv.Atoi(lim[1])
+					hi, _ := strconv.Atoi(lim[2])
+					if hi-lo < 5 {
+						continue
+					}
+				}
 			}
 			s.alsaCard = card
 			s.alsaControl = ctrl
