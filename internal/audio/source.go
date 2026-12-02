@@ -302,13 +302,39 @@ func (s *LibrespotCaptureSource) fetchFromPipe(ctx context.Context, track dj.Pla
 
 		// Trigger single-track playback on librespot --backend pipe so it decodes the full track
 		// into the FIFO at full network/CPU speed without playing directly to ALSA.
-		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		serr := s.Player.StartPlayback(sctx, dev.ID, "", []string{track.URI}, "", 0)
-		scancel()
+		// IMPORTANT: Spotify's Web API converts bare `{"uris": [...]}` calls into a synthetic
+		// `spotify:webapi` context that librespot 0.8.0 fails to resolve with 400 Bad Request.
+		// Passing a real `context_uri` (preferring the track's album URI, then its playlist URI)
+		// with `offset.uri = track.URI` resolves cleanly on stock librespot 0.8.0.
+		var contexts []string
+		if strings.HasPrefix(track.AlbumURI, "spotify:") {
+			contexts = append(contexts, track.AlbumURI)
+		}
+		if strings.HasPrefix(track.ContextURI, "spotify:") && track.ContextURI != track.AlbumURI {
+			contexts = append(contexts, track.ContextURI)
+		}
+
+		var serr error
+		var usedContext string
+		if len(contexts) > 0 {
+			for _, ctxURI := range contexts {
+				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+				serr = s.Player.StartPlayback(sctx, dev.ID, ctxURI, nil, track.URI, 0)
+				scancel()
+				if serr == nil {
+					usedContext = ctxURI
+					break
+				}
+			}
+		} else {
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			serr = s.Player.StartPlayback(sctx, dev.ID, "", []string{track.URI}, "", 0)
+			scancel()
+		}
 		if serr != nil {
 			return nil, fmt.Errorf("trigger librespot decode for %q on %q: %w", track.Title, dev.Name, serr)
 		}
-		log.Printf("[spotify-pipe] buffering %q (%s, target %ds) from %q...", track.Title, track.URI, targetFrames/sr, dev.Name)
+		log.Printf("[spotify-pipe] buffering %q (context=%s offset=%s, target %ds) from %q...", track.Title, usedContext, track.URI, targetFrames/sr, dev.Name)
 	}
 
 	startupTimeout := s.StartupTimeout
@@ -391,13 +417,22 @@ func (s *LibrespotCaptureSource) fetchFromPipe(ctx context.Context, track dj.Pla
 		}
 	}
 
-	// Best-effort pause after capturing full track so Spotify Autoplay doesn't bleed into the pipe.
+	// Synchronously pause librespot after capturing the full track so the next track in the
+	// album/playlist context does not keep decoding into the pipe and race with the next capture.
 	if activeDevID != "" && s.Player != nil {
-		go func(devID string) {
-			pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = s.Player.PausePlayback(pctx, devID)
-		}(activeDevID)
+		pctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.Player.PausePlayback(pctx, activeDevID)
+		cancel()
+
+		// Drain any in-flight bytes emitted before PausePlayback took effect.
+		drainEnd := time.Now().Add(120 * time.Millisecond)
+		for time.Now().Before(drainEnd) {
+			_ = f.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+			n, derr := f.Read(drainBuf)
+			if n == 0 || derr != nil {
+				break
+			}
+		}
 	}
 
 	if framesRead < sr {

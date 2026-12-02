@@ -451,7 +451,11 @@ type apiTrackObj struct {
 	Name       string `json:"name"`
 	Type       string `json:"type"`
 	DurationMs int    `json:"duration_ms"`
-	Artists    []struct {
+	Album      struct {
+		ID  string `json:"id"`
+		URI string `json:"uri"`
+	} `json:"album"`
+	Artists []struct {
 		Name string `json:"name"`
 	} `json:"artists"`
 }
@@ -657,12 +661,22 @@ func (m *Manager) FetchPlaylist(ctx context.Context, playlistRef string) (string
 			if artistStr == "" {
 				artistStr = "Unknown Artist"
 			}
+			trackURI := tr.URI
+			if trackURI == "" {
+				trackURI = "spotify:track:" + tr.ID
+			}
+			albumURI := tr.Album.URI
+			if albumURI == "" && tr.Album.ID != "" {
+				albumURI = "spotify:album:" + tr.Album.ID
+			}
 			tracks = append(tracks, dj.PlaylistTrack{
-				ID:       tr.ID,
-				URI:      tr.URI,
-				Title:    tr.Name,
-				Artist:   artistStr,
-				Duration: time.Duration(tr.DurationMs) * time.Millisecond,
+				ID:         tr.ID,
+				URI:        trackURI,
+				AlbumURI:   albumURI,
+				ContextURI: "spotify:playlist:" + string(playlistID),
+				Title:      tr.Name,
+				Artist:     artistStr,
+				Duration:   time.Duration(tr.DurationMs) * time.Millisecond,
 			})
 		}
 	}

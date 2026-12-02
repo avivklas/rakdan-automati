@@ -14,13 +14,15 @@ import (
 )
 
 type mockPipeSpotifyPlayer struct {
-	mu          sync.Mutex
-	fifoPath    string
-	pcmBytes    []byte
-	startedURI  string
-	startedDev  string
-	pausedCount int
-	volSet      int
+	mu             sync.Mutex
+	fifoPath       string
+	pcmBytes       []byte
+	startedContext string
+	startedOffset  string
+	startedURI     string
+	startedDev     string
+	pausedCount    int
+	volSet         int
 }
 
 func (m *mockPipeSpotifyPlayer) ListDevices(ctx context.Context) ([]dj.SpotifyDevice, error) {
@@ -34,6 +36,8 @@ func (m *mockPipeSpotifyPlayer) PlaybackState(ctx context.Context) (*dj.SpotifyP
 func (m *mockPipeSpotifyPlayer) StartPlayback(ctx context.Context, deviceID, contextURI string, trackURIs []string, offsetURI string, positionMS int) error {
 	m.mu.Lock()
 	m.startedDev = deviceID
+	m.startedContext = contextURI
+	m.startedOffset = offsetURI
 	if len(trackURIs) > 0 {
 		m.startedURI = trackURIs[0]
 	}
@@ -117,11 +121,13 @@ func TestLibrespotPipeSourceFetchAndAnalyze(t *testing.T) {
 	}
 
 	track := dj.PlaylistTrack{
-		ID:       "sp-track-1",
-		URI:      "spotify:track:sp-track-1",
-		Title:    "Scanner (Test)",
-		Artist:   "Younger Brother",
-		Duration: 30 * time.Second,
+		ID:         "sp-track-1",
+		URI:        "spotify:track:sp-track-1",
+		AlbumURI:   "spotify:album:sp-album-1",
+		ContextURI: "spotify:playlist:sp-playlist-1",
+		Title:      "Scanner (Test)",
+		Artist:     "Younger Brother",
+		Duration:   30 * time.Second,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -156,8 +162,9 @@ func TestLibrespotPipeSourceFetchAndAnalyze(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchPCM over FIFO failed: %v", err)
 	}
-	if player.startedDev != "pi-pipe" || player.startedURI != track.URI || player.volSet != 100 {
-		t.Fatalf("unexpected player triggers: dev=%q uri=%q vol=%d", player.startedDev, player.startedURI, player.volSet)
+	if player.startedDev != "pi-pipe" || player.startedContext != track.AlbumURI || player.startedOffset != track.URI || player.startedURI != "" || player.volSet != 100 || player.pausedCount != 1 {
+		t.Fatalf("unexpected player triggers: dev=%q context=%q offset=%q bareURI=%q vol=%d paused=%d",
+			player.startedDev, player.startedContext, player.startedOffset, player.startedURI, player.volSet, player.pausedCount)
 	}
 	if math.Abs(gotBuf.Duration().Seconds()-30.0) > 0.2 {
 		t.Fatalf("expected ~30s captured PCM, got %v", gotBuf.Duration())

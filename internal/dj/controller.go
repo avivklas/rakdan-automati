@@ -490,21 +490,16 @@ func (c *Controller) startSpotifyPlaylist(ctx context.Context, cmd Command) erro
 	var contextURI string
 	var uris []string
 
-	if mode == ModeRandom {
-		c.rng.Shuffle(len(queue), func(i, j int) { queue[i], queue[j] = queue[j], queue[i] })
+	contextURI = normalizeSpotifyContextURI(cmd.PlaylistURI)
+	if contextURI != "" {
+		_ = c.spPlayer.SetShuffle(pctx, dev.ID, mode == ModeRandom)
+	} else {
+		if mode == ModeRandom {
+			c.rng.Shuffle(len(queue), func(i, j int) { queue[i], queue[j] = queue[j], queue[i] })
+		}
 		for _, t := range queue {
 			if t.URI != "" {
 				uris = append(uris, t.URI)
-			}
-		}
-		_ = c.spPlayer.SetShuffle(pctx, dev.ID, false)
-	} else {
-		contextURI = normalizeSpotifyContextURI(cmd.PlaylistURI)
-		if contextURI == "" {
-			for _, t := range queue {
-				if t.URI != "" {
-					uris = append(uris, t.URI)
-				}
 			}
 		}
 		_ = c.spPlayer.SetShuffle(pctx, dev.ID, false)
@@ -587,8 +582,12 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 		}
 		c.queue = make([]PlaylistTrack, len(cmd.Tracks))
 		copy(c.queue, cmd.Tracks)
+		normPlaylistURI := normalizeSpotifyContextURI(cmd.PlaylistURI)
 		for i := range c.queue {
 			c.queue[i].Played = false
+			if c.queue[i].ContextURI == "" && normPlaylistURI != "" {
+				c.queue[i].ContextURI = normPlaylistURI
+			}
 		}
 		c.activeDeck = DeckA
 		c.activeIdx = -1
@@ -637,8 +636,11 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 				}
 			}
 			contextURI := normalizeSpotifyContextURI(c.playlistURI)
+			if contextURI == "" {
+				contextURI = tr.AlbumURI
+			}
 			var err error
-			if c.mode != ModeRandom && contextURI != "" && tr.URI != "" {
+			if contextURI != "" && tr.URI != "" {
 				err = c.spPlayer.StartPlayback(pctx, c.selectedDeviceID, contextURI, nil, tr.URI, 0)
 			} else {
 				err = c.spPlayer.StartPlayback(pctx, c.selectedDeviceID, "", uris, "", 0)

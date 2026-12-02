@@ -114,16 +114,18 @@ type DeckSnapshot struct {
 
 // PlaylistTrack is a lightweight entry in the active queue.
 type PlaylistTrack struct {
-	ID       string        `json:"id"`
-	URI      string        `json:"uri,omitempty"`
-	Title    string        `json:"title"`
-	Artist   string        `json:"artist"`
-	Duration time.Duration `json:"duration"`
-	BPM      float64       `json:"bpm,omitempty"`
-	Key      string        `json:"key,omitempty"`
-	Energy   float64       `json:"energy,omitempty"`
-	Analyzed bool          `json:"analyzed"`
-	Played   bool          `json:"played"`
+	ID         string        `json:"id"`
+	URI        string        `json:"uri,omitempty"`
+	AlbumURI   string        `json:"album_uri,omitempty"`
+	ContextURI string        `json:"context_uri,omitempty"`
+	Title      string        `json:"title"`
+	Artist     string        `json:"artist"`
+	Duration   time.Duration `json:"duration"`
+	BPM        float64       `json:"bpm,omitempty"`
+	Key        string        `json:"key,omitempty"`
+	Energy     float64       `json:"energy,omitempty"`
+	Analyzed   bool          `json:"analyzed"`
+	Played     bool          `json:"played"`
 }
 
 // PlaylistSummary represents a selectable Spotify playlist (private, collaborative, or public).

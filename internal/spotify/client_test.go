@@ -188,6 +188,7 @@ func TestFetchPlaylistFeb2026AndLegacy(t *testing.T) {
 								"name":        "Sunset Groove",
 								"type":        "track",
 								"duration_ms": 210000,
+								"album":       map[string]any{"id": "alb1", "uri": "spotify:album:alb1"},
 								"artists":     []map[string]any{{"name": "Artist One"}},
 							},
 						},
@@ -215,6 +216,7 @@ func TestFetchPlaylistFeb2026AndLegacy(t *testing.T) {
 							"name":        "Night Pulse",
 							"type":        "track",
 							"duration_ms": 195000,
+							"album":       map[string]any{"id": "alb2"},
 							"artists":     []map[string]any{{"name": "Artist Two"}},
 						},
 					},
@@ -238,7 +240,10 @@ func TestFetchPlaylistFeb2026AndLegacy(t *testing.T) {
 	if name != "chill" || len(tracks) != 2 {
 		t.Fatalf("expected chill with 2 tracks, got %q with %d tracks", name, len(tracks))
 	}
-	if tracks[0].Title != "Sunset Groove" || tracks[1].Title != "Night Pulse" {
-		t.Errorf("unexpected parsed tracks: %+v", tracks)
+	if tracks[0].Title != "Sunset Groove" || tracks[0].AlbumURI != "spotify:album:alb1" || tracks[0].ContextURI != "spotify:playlist:pl2026" {
+		t.Errorf("unexpected parsed track[0]: %+v", tracks[0])
+	}
+	if tracks[1].Title != "Night Pulse" || tracks[1].AlbumURI != "spotify:album:alb2" || tracks[1].ContextURI != "spotify:playlist:pl2026" {
+		t.Errorf("unexpected parsed track[1]: %+v", tracks[1])
 	}
 }
