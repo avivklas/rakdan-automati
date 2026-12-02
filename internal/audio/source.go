@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"rakdan-automati/internal/dj"
@@ -24,18 +27,60 @@ type TrackSource interface {
 	FetchPCM(ctx context.Context, track dj.PlaylistTrack) (*Buffer, error)
 }
 
-// LibrespotCaptureSource reads raw 44.1 kHz 16-bit stereo PCM captured from a headless
-// librespot instance (via named pipe / FIFO or ALSA loopback device).
+// LibrespotCaptureSource captures full-length raw 44.1 kHz 16-bit stereo PCM from a
+// headless librespot instance (via named FIFO pipe with --backend pipe, or ALSA loopback).
+// When Player is attached, FetchPCM automatically triggers single-track playback on the
+// local Raspberry Pi librespot pipe device, streaming the entire song faster-than-realtime
+// directly into Go RAM for FFT BPM/Key/RMS energy analysis and dual-deck beatmatched mixing.
 type LibrespotCaptureSource struct {
-	PipePath        string        // e.g. /tmp/librespot.pcm (from librespot --backend pipe)
-	ALSALoopDevice  string        // e.g. hw:Loopback,1,0 (captured via arecord)
-	CaptureDuration time.Duration // Default buffer window if track duration is unknown
+	PipePath        string           // e.g. /run/rakdan-automati/librespot.pcm
+	ALSALoopDevice  string           // e.g. hw:Loopback,1,0 (captured via arecord)
+	Player          dj.SpotifyPlayer // Optional Spotify Connect player used to trigger each track URI on librespot
+	DeviceHint      string           // Preferred device substring (default: "rakdan")
+	CaptureDuration time.Duration    // Default buffer window if track duration is unknown
+	StartupTimeout  time.Duration    // Max wait for first PCM byte after StartPlayback (default: 15s)
+	IdleTimeout     time.Duration    // Idle gap indicating end-of-track on pipe (default: 1.8s)
 	SampleRate      int
 	Channels        int
+
+	mu      sync.Mutex
+	volInit bool
 }
 
 func (s *LibrespotCaptureSource) Configured() bool {
 	return s.PipePath != "" || s.ALSALoopDevice != ""
+}
+
+func (s *LibrespotCaptureSource) pickPipeDevice(devices []dj.SpotifyDevice) *dj.SpotifyDevice {
+	var avail []dj.SpotifyDevice
+	for _, d := range devices {
+		if !d.IsRestricted {
+			avail = append(avail, d)
+		}
+	}
+	if len(avail) == 0 {
+		return nil
+	}
+	hint := strings.ToLower(strings.TrimSpace(s.DeviceHint))
+	if hint != "" {
+		for i := range avail {
+			if strings.Contains(strings.ToLower(avail[i].Name), hint) {
+				return &avail[i]
+			}
+		}
+	}
+	for i := range avail {
+		name := strings.ToLower(avail[i].Name)
+		if strings.Contains(name, "rakdan") || strings.Contains(name, "raspotify") || strings.Contains(name, "librespot") || strings.Contains(name, "raspberry") {
+			return &avail[i]
+		}
+	}
+	for i := range avail {
+		if avail[i].IsActive {
+			return &avail[i]
+		}
+	}
+	return &avail[0]
 }
 
 func (s *LibrespotCaptureSource) FetchPCM(ctx context.Context, track dj.PlaylistTrack) (*Buffer, error) {
@@ -47,22 +92,22 @@ func (s *LibrespotCaptureSource) FetchPCM(ctx context.Context, track dj.Playlist
 	if ch <= 0 {
 		ch = DefaultChannels
 	}
+
+	const maxTrackDur = 12 * time.Minute
 	dur := track.Duration
-	if dur <= 0 || dur > 15*time.Minute {
+	if dur <= 0 {
 		dur = s.CaptureDuration
 		if dur <= 0 {
-			dur = 3 * time.Minute
+			dur = 4 * time.Minute
 		}
 	}
-	targetBytes := int(dur.Seconds() * float64(sr*ch*2))
+	if dur > maxTrackDur {
+		dur = maxTrackDur
+	}
+	targetFrames := int(math.Ceil(dur.Seconds() * float64(sr)))
 
 	if s.PipePath != "" {
-		f, err := os.Open(s.PipePath)
-		if err != nil {
-			return nil, fmt.Errorf("open librespot pipe %q: %w", s.PipePath, err)
-		}
-		defer f.Close()
-		return readRawPCMWithContext(ctx, f, targetBytes, sr, ch)
+		return s.fetchFromPipe(ctx, track, targetFrames, sr, ch)
 	}
 
 	if s.ALSALoopDevice != "" {
@@ -83,13 +128,169 @@ func (s *LibrespotCaptureSource) FetchPCM(ctx context.Context, track dj.Playlist
 		if err := cmd.Start(); err != nil {
 			return nil, fmt.Errorf("start arecord on %q: %w", s.ALSALoopDevice, err)
 		}
-		buf, readErr := readRawPCMWithContext(ctx, stdout, targetBytes, sr, ch)
+		buf, readErr := readRawPCMWithContext(ctx, stdout, targetFrames*ch*2, sr, ch)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return buf, readErr
 	}
 
 	return nil, errors.New("librespot capture source is not configured")
+}
+
+func (s *LibrespotCaptureSource) fetchFromPipe(ctx context.Context, track dj.PlaylistTrack, targetFrames, sr, ch int) (*Buffer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := os.Stat(s.PipePath); err != nil {
+		return nil, fmt.Errorf("librespot PCM pipe %q not found: %w", s.PipePath, err)
+	}
+
+	// Open FIFO O_RDWR|O_NONBLOCK so Go's runtime netpoller supports SetReadDeadline cleanly
+	// without ever blocking indefinitely if librespot has not opened the write end yet.
+	f, err := os.OpenFile(s.PipePath, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open librespot pipe %q: %w", s.PipePath, err)
+	}
+	defer f.Close()
+
+	// Drain any stale leftover bytes from a previous track before triggering the new track.
+	drainBuf := make([]byte, 32768)
+	for {
+		_ = f.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+		n, derr := f.Read(drainBuf)
+		if n == 0 || derr != nil {
+			break
+		}
+	}
+
+	var activeDevID string
+	if s.Player != nil && strings.HasPrefix(track.URI, "spotify:") {
+		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		devices, derr := s.Player.ListDevices(pctx)
+		cancel()
+		if derr != nil {
+			return nil, fmt.Errorf("list Spotify Connect devices: %w", derr)
+		}
+		dev := s.pickPipeDevice(devices)
+		if dev == nil {
+			return nil, errors.New("Raspberry Pi Spotify decoder ('Rakdan Automati') is not active — open the Spotify app on your phone once, tap Devices -> 'Rakdan Automati', then reload your playlist")
+		}
+		activeDevID = dev.ID
+
+		if !s.volInit {
+			vctx, vcancel := context.WithTimeout(ctx, 4*time.Second)
+			if s.Player.SetVolume(vctx, dev.ID, 100) == nil {
+				s.volInit = true
+			}
+			vcancel()
+		}
+
+		// Trigger single-track playback on librespot --backend pipe so it decodes the full track
+		// into the FIFO at full network/CPU speed without playing directly to ALSA.
+		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+		serr := s.Player.StartPlayback(sctx, dev.ID, "", []string{track.URI}, "", 0)
+		scancel()
+		if serr != nil {
+			return nil, fmt.Errorf("trigger librespot decode for %q on %q: %w", track.Title, dev.Name, serr)
+		}
+		log.Printf("[spotify-pipe] buffering %q (%s, target %ds) from %q...", track.Title, track.URI, targetFrames/sr, dev.Name)
+	}
+
+	startupTimeout := s.StartupTimeout
+	if startupTimeout <= 0 {
+		startupTimeout = 15 * time.Second
+	}
+	idleTimeout := s.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 1800 * time.Millisecond
+	}
+
+	buf := NewBuffer(sr, ch, targetFrames)
+	frameBytes := ch * 2
+	chunk := make([]byte, 32768)
+	var carry [8]byte
+	carryLen := 0
+
+	framesRead := 0
+	startedAt := time.Now()
+	lastDataAt := time.Time{}
+
+	for framesRead < targetFrames {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+
+		_ = f.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		n, rerr := f.Read(chunk)
+		if n > 0 {
+			lastDataAt = time.Now()
+			data := chunk[:n]
+			if carryLen > 0 {
+				combined := make([]byte, carryLen+len(data))
+				copy(combined, carry[:carryLen])
+				copy(combined[carryLen:], data)
+				data = combined
+				carryLen = 0
+			}
+			completeFrames := len(data) / frameBytes
+			rem := len(data) % frameBytes
+			if rem > 0 {
+				copy(carry[:rem], data[completeFrames*frameBytes:])
+				carryLen = rem
+			}
+			if completeFrames > targetFrames-framesRead {
+				completeFrames = targetFrames - framesRead
+			}
+			baseOut := framesRead * ch
+			for i := 0; i < completeFrames*ch; i++ {
+				sample := int16(binary.LittleEndian.Uint16(data[i*2 : i*2+2]))
+				buf.Samples[baseOut+i] = float32(sample) / 32768.0
+			}
+			framesRead += completeFrames
+			continue
+		}
+
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrDeadlineExceeded) {
+				if framesRead == 0 {
+					if time.Since(startedAt) >= startupTimeout {
+						return nil, fmt.Errorf("timed out waiting for Spotify audio on pipe %q — verify rakdan-librespot service is running and 'Rakdan Automati' is selected in Spotify", s.PipePath)
+					}
+					continue
+				}
+				// Once at least 1 second of audio has flowed, an idle gap means librespot finished decoding the track.
+				if framesRead >= sr && time.Since(lastDataAt) >= idleTimeout {
+					break
+				}
+				if time.Since(lastDataAt) >= startupTimeout {
+					break
+				}
+				continue
+			}
+			if errors.Is(rerr, io.EOF) && framesRead > 0 {
+				break
+			}
+			return nil, fmt.Errorf("read librespot pipe %q: %w", s.PipePath, rerr)
+		}
+	}
+
+	// Best-effort pause after capturing full track so Spotify Autoplay doesn't bleed into the pipe.
+	if activeDevID != "" && s.Player != nil {
+		go func(devID string) {
+			pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = s.Player.PausePlayback(pctx, devID)
+		}(activeDevID)
+	}
+
+	if framesRead < sr {
+		return nil, fmt.Errorf("received insufficient Spotify PCM audio for %q (%d frames)", track.Title, framesRead)
+	}
+	buf.Samples = buf.Samples[:framesRead*ch]
+	log.Printf("[spotify-pipe] captured %q: %.1fs PCM in %.1fs", track.Title, float64(framesRead)/float64(sr), time.Since(startedAt).Seconds())
+	return buf, nil
 }
 
 func readRawPCMWithContext(ctx context.Context, r io.Reader, targetBytes, sampleRate, channels int) (*Buffer, error) {
@@ -494,18 +695,26 @@ func (c *CompositeSource) FetchPCM(ctx context.Context, track dj.PlaylistTrack) 
 	if strings.HasPrefix(track.URI, "demo:") && c.Synth != nil {
 		return c.Synth.FetchPCM(ctx, track)
 	}
+	var lastErr error
 	if c.Local != nil && c.Local.Dir != "" {
-		if buf, err := c.Local.FetchPCM(ctx, track); err == nil {
+		buf, err := c.Local.FetchPCM(ctx, track)
+		if err == nil {
 			return buf, nil
 		}
+		lastErr = err
 	}
 	if c.Librespot != nil && c.Librespot.Configured() {
-		if buf, err := c.Librespot.FetchPCM(ctx, track); err == nil {
+		buf, err := c.Librespot.FetchPCM(ctx, track)
+		if err == nil {
 			return buf, nil
 		}
+		lastErr = err
 	}
 	if c.EnableSynthFallback && c.Synth != nil {
 		return c.Synth.FetchPCM(ctx, track)
+	}
+	if lastErr != nil {
+		return nil, lastErr
 	}
 	return nil, fmt.Errorf("no PCM audio source available for track %q (%s)", track.Title, track.ID)
 }

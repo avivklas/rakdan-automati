@@ -422,10 +422,17 @@
     }
 
     const isSpotifyConnect = snap.playback_backend === "spotify_connect";
+    const isSpotifyDSP = !isSpotifyConnect && typeof snap.playlist_uri === "string" && snap.playlist_uri.startsWith("spotify:");
     const badgeEl = $("backend-badge");
     if (badgeEl) {
-      badgeEl.textContent = isSpotifyConnect ? "SPOTIFY CONNECT · FULL SONGS" : "LOCAL DSP MIXER";
-      badgeEl.classList.toggle("spotify", isSpotifyConnect);
+      if (isSpotifyConnect) {
+        badgeEl.textContent = "SPOTIFY CONNECT";
+      } else if (isSpotifyDSP) {
+        badgeEl.textContent = "SPOTIFY · DSP MIXER";
+      } else {
+        badgeEl.textContent = "LOCAL DSP MIXER";
+      }
+      badgeEl.classList.toggle("spotify", isSpotifyConnect || isSpotifyDSP);
     }
     if (snap.active_device_id) {
       const sel = $("select-spotify-device");

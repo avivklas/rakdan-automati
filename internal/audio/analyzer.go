@@ -50,16 +50,15 @@ func (a *Analyzer) Analyze(base dj.PlaylistTrack, buf *Buffer) dj.TrackMetadata 
 		return meta
 	}
 
-	mono := buf.ToMono()
 	sr := float64(buf.SampleRate)
-	onsetEnv, chroma := computeSpectralFluxAndChroma(mono, sr)
+	onsetEnv, chroma := computeSpectralFluxAndChroma(buf, sr)
 
 	bpm, beatOffset := a.detectBPMAndPhase(onsetEnv, sr)
 	meta.BPM = math.Round(bpm*10) / 10
 	meta.FirstBeatOffset = beatOffset
 	meta.Key = detectCamelotKey(chroma)
 
-	curve, segments, cueIn, cueOut, peakRMS, avgEnergy := a.analyzeEnergyAndStructure(mono, sr, meta.BPM, beatOffset)
+	curve, segments, cueIn, cueOut, peakRMS, avgEnergy := a.analyzeEnergyAndStructure(buf, sr, meta.BPM, beatOffset)
 	meta.EnergyCurve = curve
 	meta.Segments = segments
 	meta.OptimalCueIn = cueIn
@@ -70,8 +69,21 @@ func (a *Analyzer) Analyze(base dj.PlaylistTrack, buf *Buffer) dj.TrackMetadata 
 	return meta
 }
 
-func computeSpectralFluxAndChroma(mono []float64, sampleRate float64) ([]float64, [12]float64) {
-	numFrames := (len(mono) - fftSize) / hopSize
+func monoAt(buf *Buffer, frame int) float64 {
+	if buf.Channels == 1 {
+		return float64(buf.Samples[frame])
+	}
+	base := frame * buf.Channels
+	var sum float64
+	for c := 0; c < buf.Channels; c++ {
+		sum += float64(buf.Samples[base+c])
+	}
+	return sum / float64(buf.Channels)
+}
+
+func computeSpectralFluxAndChroma(buf *Buffer, sampleRate float64) ([]float64, [12]float64) {
+	totalFrames := buf.NumFrames()
+	numFrames := (totalFrames - fftSize) / hopSize
 	if numFrames < 2 {
 		return nil, [12]float64{}
 	}
@@ -94,7 +106,7 @@ func computeSpectralFluxAndChroma(mono []float64, sampleRate float64) ([]float64
 	for f := 0; f < numFrames; f++ {
 		start := f * hopSize
 		for i := 0; i < fftSize; i++ {
-			fftBuf[i] = complex(mono[start+i]*window[i], 0)
+			fftBuf[i] = complex(monoAt(buf, start+i)*window[i], 0)
 		}
 		FFT(fftBuf)
 
@@ -354,7 +366,7 @@ func pearsonRotated(chroma [12]float64, profile [12]float64, root int) float64 {
 }
 
 func (a *Analyzer) analyzeEnergyAndStructure(
-	mono []float64,
+	buf *Buffer,
 	sampleRate float64,
 	bpm float64,
 	beatOffset time.Duration,
@@ -366,12 +378,13 @@ func (a *Analyzer) analyzeEnergyAndStructure(
 	peakRMS float64,
 	avgEnergy float64,
 ) {
-	totalDur := time.Duration(float64(len(mono)) / sampleRate * float64(time.Second))
+	totalFrames := buf.NumFrames()
+	totalDur := time.Duration(float64(totalFrames) / sampleRate * float64(time.Second))
 	winSamples := int(math.Round(sampleRate)) // 1-second analysis windows
 	if winSamples < 1 {
 		winSamples = DefaultSampleRate
 	}
-	numWins := (len(mono) + winSamples - 1) / winSamples
+	numWins := (totalFrames + winSamples - 1) / winSamples
 	if numWins == 0 {
 		return nil, nil, 0, totalDur, 0, 0
 	}
@@ -380,12 +393,13 @@ func (a *Analyzer) analyzeEnergyAndStructure(
 	for w := 0; w < numWins; w++ {
 		start := w * winSamples
 		end := start + winSamples
-		if end > len(mono) {
-			end = len(mono)
+		if end > totalFrames {
+			end = totalFrames
 		}
 		var sumSq float64
 		for i := start; i < end; i++ {
-			sumSq += mono[i] * mono[i]
+			v := monoAt(buf, i)
+			sumSq += v * v
 		}
 		rmsVals[w] = math.Sqrt(sumSq / float64(end-start))
 	}
@@ -403,14 +417,14 @@ func (a *Analyzer) analyzeEnergyAndStructure(
 		peakRMS = 1.0
 	}
 
-	energyCurve = make([]float64, numWins)
+	rawCurve := make([]float64, numWins)
 	var sumNorm float64
 	for i, r := range rmsVals {
 		norm := r / peakRMS
 		if norm > 1.0 {
 			norm = 1.0
 		}
-		energyCurve[i] = math.Round(norm*1000) / 1000
+		rawCurve[i] = math.Round(norm*1000) / 1000
 		sumNorm += norm
 	}
 	avgEnergy = math.Round((sumNorm/float64(numWins))*1000) / 1000
@@ -420,15 +434,44 @@ func (a *Analyzer) analyzeEnergyAndStructure(
 		thresh = highEnergyFrac
 	}
 
-	// Locate first and last high-energy window indices.
+	// Compute a 3-second rolling energy average so isolated 1-second swells in an ambient
+	// intro or quiet outro do not trigger OptimalCueIn or delay OptimalCueOut prematurely.
+	sustained := make([]float64, numWins)
+	for i := 0; i < numWins; i++ {
+		lo := i - 1
+		if lo < 0 {
+			lo = 0
+		}
+		hi := i + 1
+		if hi >= numWins {
+			hi = numWins - 1
+		}
+		var sum float64
+		for j := lo; j <= hi; j++ {
+			sum += rawCurve[j]
+		}
+		sustained[i] = sum / float64(hi-lo+1)
+	}
+
+	// Locate first and last sustained high-energy window indices.
 	firstPeakIdx := -1
 	lastPeakIdx := -1
-	for i, e := range energyCurve {
-		if e >= thresh {
+	for i := 0; i < numWins; i++ {
+		if rawCurve[i] >= thresh && sustained[i] >= thresh*0.92 {
 			if firstPeakIdx == -1 {
 				firstPeakIdx = i
 			}
 			lastPeakIdx = i
+		}
+	}
+	if firstPeakIdx == -1 {
+		for i, e := range rawCurve {
+			if e >= thresh {
+				if firstPeakIdx == -1 {
+					firstPeakIdx = i
+				}
+				lastPeakIdx = i
+			}
 		}
 	}
 	if firstPeakIdx == -1 {
@@ -438,13 +481,13 @@ func (a *Analyzer) analyzeEnergyAndStructure(
 
 	// Label every 1-second window and merge adjacent segments of the same structural type.
 	labels := make([]string, numWins)
-	for i, e := range energyCurve {
+	for i, e := range rawCurve {
 		switch {
 		case e >= thresh:
 			labels[i] = "peak"
 		case i > lastPeakIdx:
 			labels[i] = "outro"
-		case e >= 0.40 || (i > 0 && i < firstPeakIdx && energyCurve[i] > energyCurve[i-1]+0.05):
+		case e >= 0.40 || (i > 0 && i < firstPeakIdx && rawCurve[i] > rawCurve[i-1]+0.05):
 			labels[i] = "build"
 		default:
 			labels[i] = "low_energy"
@@ -501,7 +544,32 @@ func (a *Analyzer) analyzeEnergyAndStructure(
 		}
 	}
 
+	energyCurve = downsampleCurve(rawCurve, 160)
 	return energyCurve, segments, cueIn, cueOut, peakRMS, avgEnergy
+}
+
+func downsampleCurve(curve []float64, maxBars int) []float64 {
+	if len(curve) <= maxBars || maxBars <= 0 {
+		return curve
+	}
+	out := make([]float64, maxBars)
+	n := float64(len(curve))
+	for i := 0; i < maxBars; i++ {
+		lo := int(math.Floor(float64(i) * n / float64(maxBars)))
+		hi := int(math.Ceil(float64(i+1) * n / float64(maxBars)))
+		if hi > len(curve) {
+			hi = len(curve)
+		}
+		if hi <= lo {
+			hi = lo + 1
+		}
+		var sum float64
+		for j := lo; j < hi; j++ {
+			sum += curve[j]
+		}
+		out[i] = math.Round((sum/float64(hi-lo))*1000) / 1000
+	}
+	return out
 }
 
 func snapToBeat(ts, offset, beatDur time.Duration) time.Duration {

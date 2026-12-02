@@ -34,7 +34,7 @@ func main() {
 		localAudioDir = flag.String("local-dir", envOrDefault("RAKDAN_LOCAL_DIR", "AUTODJ_LOCAL_DIR", ""), "Optional local folder containing .wav/.mp3/.flac tracks")
 		tokenFile     = flag.String("token-file", envOrDefault("RAKDAN_TOKEN_FILE", "AUTODJ_TOKEN_FILE", ".spotify_token.json"), "Optional JSON path for persisting runtime Spotify tokens (empty disables disk write)")
 		recordWAV     = flag.String("record-wav", envOrDefault("RAKDAN_RECORD_WAV", "AUTODJ_RECORD_WAV", ""), "Optional path to record live master DJ mix as a .wav file")
-		synthFallback = flag.Bool("synth-fallback", true, "Fallback to procedural electronic synth PCM when librespot/local files are unavailable")
+		synthFallback = flag.Bool("synth-fallback", envBoolOrDefault("RAKDAN_SYNTH_FALLBACK", "AUTODJ_SYNTH_FALLBACK", true), "Fallback to procedural electronic synth PCM when librespot/local files are unavailable")
 		autoDemo      = flag.Bool("demo", envBoolOrDefault("RAKDAN_DEMO", "AUTODJ_DEMO", false), "Automatically load and play the built-in Demo Electronic Party Set on startup")
 		enableTLS     = flag.Bool("tls", envBoolOrDefault("RAKDAN_TLS", "AUTODJ_TLS", false), "Enable HTTPS with auto-generated self-signed TLS cert (allows https://<pi-ip>/callback in Spotify)")
 		tlsCert       = flag.String("tls-cert", envOrDefault("RAKDAN_TLS_CERT", "AUTODJ_TLS_CERT", "tls.crt"), "TLS certificate path when -tls is enabled")
@@ -52,15 +52,22 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 1. Configure PCM TrackSource pipeline (Local -> Librespot Capture -> Synth Fallback).
+	spotifyMgr := spotifyclient.NewManager(*tokenFile)
+
+	// 1. Configure PCM TrackSource pipeline (Local -> Librespot Pipe/Loopback Spotify Decoder -> Synth Fallback).
 	source := &audio.CompositeSource{
 		Local: &audio.LocalFileSource{Dir: *localAudioDir},
 		Librespot: &audio.LibrespotCaptureSource{
 			PipePath:       *librespotPipe,
 			ALSALoopDevice: *alsaLoopback,
+			Player:         spotifyMgr,
+			DeviceHint:     "rakdan",
 		},
 		Synth:               audio.NewSynthDemoSource(),
 		EnableSynthFallback: *synthFallback,
+	}
+	if *librespotPipe != "" {
+		log.Printf("[audio] Spotify DSP pipe decoder enabled on %s (full FFT analysis + beatmatched mixing)", *librespotPipe)
 	}
 
 	// 2. Configure OutputSink (ALSA hardware or ClockedNull + Live Browser Monitor Hub + optional WAV recorder).
@@ -95,7 +102,6 @@ func main() {
 	analyzer := audio.NewAnalyzer()
 	worker := audio.NewAnalysisWorker(source, analyzer)
 	mixer := audio.NewAudioMixer(audio.DefaultSampleRate, teeSink)
-	spotifyMgr := spotifyclient.NewManager(*tokenFile)
 	sysVol := audio.NewLinuxSystemVolume(*alsaCard, *alsaControl)
 	if svSt := sysVol.Status(); svSt.Available {
 		log.Printf("[audio] Raspberry Pi system mixer detected: %s (%s) @ %d%%", svSt.Control, svSt.Backend, svSt.VolumePercent)

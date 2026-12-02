@@ -77,14 +77,15 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
 fi
 
 if [[ "$UNINSTALL" == "true" ]]; then
-  log "Stopping and removing ${SERVICE_NAME}..."
+  log "Stopping and removing ${SERVICE_NAME} and rakdan-librespot..."
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now "${SERVICE_NAME}" 2>/dev/null || true
-    rm -f "${SERVICE_FILE}"
+    systemctl disable --now rakdan-librespot 2>/dev/null || true
+    rm -f "${SERVICE_FILE}" /etc/systemd/system/rakdan-librespot.service
     systemctl daemon-reload || true
   fi
   rm -f "${INSTALL_BIN}"
-  log "Removed binary and systemd service."
+  log "Removed binary and systemd services."
   log "Config (${CONFIG_DIR}) and tokens (${DATA_DIR}) were preserved. Delete manually if desired."
   exit 0
 fi
@@ -205,9 +206,9 @@ RAKDAN_TLS_KEY=${DATA_DIR}/tls.key
 # RAKDAN_AUTH_USER=dj
 # RAKDAN_AUTH_PASS=change-me
 
-# Optional: Headless Spotify Connect (librespot) PCM capture
-# RAKDAN_ALSA_LOOPBACK=hw:Loopback,1,0
-# RAKDAN_LIBRESPOT_PIPE=/tmp/librespot.pcm
+# Headless Spotify PCM pipe decoder (auto-configured below when librespot is installed)
+# RAKDAN_LIBRESPOT_PIPE=/run/rakdan-automati/librespot.pcm
+# RAKDAN_SYNTH_FALLBACK=false
 EOF
   chmod 0640 "${ENV_FILE}"
   chown root:"${SERVICE_USER}" "${ENV_FILE}" || true
@@ -215,11 +216,88 @@ else
   log "Preserving existing configuration at ${ENV_FILE}."
 fi
 
+# Install headless librespot (via Raspotify package) and run it as a dedicated
+# rakdan-librespot.service piping 320 kbps raw S16 stereo PCM directly into Rakdan Automati
+# so real Spotify tracks undergo full FFT BPM/Key/RMS energy analysis and dual-deck beatmatched mixing.
+LIBRESPOT_PIPE_PATH="/run/rakdan-automati/librespot.pcm"
+LIBRESPOT_SERVICE="rakdan-librespot"
+LIBRESPOT_SERVICE_FILE="/etc/systemd/system/${LIBRESPOT_SERVICE}.service"
+LIBRESPOT_CACHE_DIR="${DATA_DIR}/librespot-cache"
+RASPOTIFY_STATUS="skipped"
+
+if [[ "${INSTALL_RASPOTIFY}" == "true" ]]; then
+  ARCH_NOW="$(uname -m)"
+  if command -v apt-get >/dev/null 2>&1 && [[ "${ARCH_NOW}" =~ ^(aarch64|arm64|armv7l|armv7.*|x86_64|amd64)$ ]]; then
+    if ! command -v librespot >/dev/null 2>&1; then
+      log "Installing librespot (via Raspotify package) for real Spotify DSP mixing..."
+      if curl -sL https://dtcooper.github.io/raspotify/install.sh | sh; then
+        RASPOTIFY_STATUS="installed"
+      else
+        warn "librespot/Raspotify installation did not complete (continuing without local pipe decoder)."
+        RASPOTIFY_STATUS="failed"
+      fi
+    else
+      RASPOTIFY_STATUS="already_installed"
+    fi
+
+    LIBRESPOT_BIN="$(command -v librespot || true)"
+    if [[ -n "${LIBRESPOT_BIN}" ]]; then
+      # Disable stock raspotify.service (which plays directly to ALSA bypassing our DJ mixer).
+      if systemctl list-unit-files raspotify.service >/dev/null 2>&1; then
+        systemctl disable --now raspotify >/dev/null 2>&1 || true
+      fi
+
+      # Preserve any existing Raspotify Spotify Connect credentials so the user doesn't have to re-pair.
+      install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${LIBRESPOT_CACHE_DIR}"
+      if [[ -f /var/cache/raspotify/credentials.json && ! -f "${LIBRESPOT_CACHE_DIR}/credentials.json" ]]; then
+        log "Migrating existing Raspotify Spotify Connect pairing into ${LIBRESPOT_CACHE_DIR}..."
+        cp /var/cache/raspotify/credentials.json "${LIBRESPOT_CACHE_DIR}/credentials.json"
+        chown "${SERVICE_USER}:${SERVICE_USER}" "${LIBRESPOT_CACHE_DIR}/credentials.json"
+        chmod 0600 "${LIBRESPOT_CACHE_DIR}/credentials.json"
+      fi
+
+      log "Installing headless Spotify PCM pipe decoder service (${LIBRESPOT_SERVICE})..."
+      cat > "${LIBRESPOT_SERVICE_FILE}" <<EOF
+[Unit]
+Description=Rakdan Automati — Headless Spotify PCM Decoder (librespot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+RuntimeDirectory=rakdan-automati
+RuntimeDirectoryMode=0755
+ExecStartPre=/bin/sh -c 'test -p ${LIBRESPOT_PIPE_PATH} || mkfifo -m 0660 ${LIBRESPOT_PIPE_PATH}'
+ExecStart=${LIBRESPOT_BIN} --name "Rakdan Automati" --backend pipe --device ${LIBRESPOT_PIPE_PATH} --format S16 --bitrate 320 --initial-volume 100 --disable-gapless --cache ${LIBRESPOT_CACHE_DIR} --cache-size-limit 512M
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+      # Automatically wire RAKDAN_LIBRESPOT_PIPE into rakdan-automati.env if not already configured.
+      if ! grep -q '^RAKDAN_LIBRESPOT_PIPE=' "${ENV_FILE}" 2>/dev/null; then
+        log "Enabling real Spotify DSP pipe mode in ${ENV_FILE}..."
+        cat >> "${ENV_FILE}" <<EOF
+
+# Real Spotify DSP Analysis & Dual-Deck Beatmatched Mixing (auto-configured)
+RAKDAN_LIBRESPOT_PIPE=${LIBRESPOT_PIPE_PATH}
+RAKDAN_SYNTH_FALLBACK=false
+EOF
+      fi
+      RASPOTIFY_STATUS="pipe_active"
+    fi
+  fi
+fi
+
 log "Installing systemd service at ${SERVICE_FILE}..."
 cat > "${SERVICE_FILE}" <<EOF
 [Unit]
 Description=Rakdan Automati — Autonomous Party DJ System
-After=network-online.target sound.target
+After=network-online.target sound.target ${LIBRESPOT_SERVICE}.service
 Wants=network-online.target
 
 [Service]
@@ -238,44 +316,12 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
 
-# Optional: Install Raspotify (librespot) so the Raspberry Pi acts as a native
-# Spotify Connect speaker ('Rakdan Automati') for real full-length Spotify Premium playback.
-RASPOTIFY_STATUS="skipped"
-if [[ "${INSTALL_RASPOTIFY}" == "true" ]]; then
-  ARCH_NOW="$(uname -m)"
-  if command -v apt-get >/dev/null 2>&1 && [[ "${ARCH_NOW}" =~ ^(aarch64|arm64|armv7l|armv7.*|x86_64|amd64)$ ]]; then
-    if ! command -v librespot >/dev/null 2>&1 && ! dpkg -s raspotify >/dev/null 2>&1; then
-      log "Installing Raspotify (Spotify Connect speaker for full-length Spotify Premium audio)..."
-      if curl -sL https://dtcooper.github.io/raspotify/install.sh | sh; then
-        RASPOTIFY_STATUS="installed"
-      else
-        warn "Raspotify installation did not complete (continuing — you can still cast to any Spotify Connect speaker)."
-        RASPOTIFY_STATUS="failed"
-      fi
-    else
-      RASPOTIFY_STATUS="already_installed"
-    fi
-
-    if [[ -f /etc/raspotify/conf ]] && ! grep -q '^LIBRESPOT_NAME=' /etc/raspotify/conf 2>/dev/null; then
-      log "Configuring Raspotify speaker name as 'Rakdan Automati' (320 kbps)..."
-      cat >> /etc/raspotify/conf <<'RCONF'
-
-# Configured by Rakdan Automati
-LIBRESPOT_NAME="Rakdan Automati"
-LIBRESPOT_BITRATE="320"
-LIBRESPOT_INITIAL_VOLUME="85"
-RCONF
-      systemctl enable raspotify >/dev/null 2>&1 || true
-      systemctl restart raspotify >/dev/null 2>&1 || true
-    elif systemctl list-unit-files raspotify.service >/dev/null 2>&1; then
-      systemctl enable raspotify >/dev/null 2>&1 || true
-      systemctl start raspotify >/dev/null 2>&1 || true
-    fi
-  fi
-fi
-
-log "Enabling and starting ${SERVICE_NAME}..."
+log "Enabling and starting services..."
 systemctl daemon-reload
+if [[ "${RASPOTIFY_STATUS}" == "pipe_active" ]]; then
+  systemctl enable "${LIBRESPOT_SERVICE}"
+  systemctl restart "${LIBRESPOT_SERVICE}"
+fi
 systemctl enable "${SERVICE_NAME}"
 systemctl restart "${SERVICE_NAME}"
 
@@ -286,14 +332,14 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
   [[ -n "${PI_IP}" ]] || PI_IP="$(hostname).local"
   log "Successfully installed ${INSTALLED_VER}!"
   echo ""
-  echo "  Web Remote UI : ${URL_SCHEME}://${PI_IP}:${URL_PORT}"
-  echo "  Config File   : ${ENV_FILE}"
-  if [[ "${RASPOTIFY_STATUS}" == "installed" || "${RASPOTIFY_STATUS}" == "already_installed" ]]; then
-    echo "  Spotify Speaker: Rakdan Automati (Raspotify active — select it once in your Spotify app on the same Wi-Fi)"
+  echo "  Web Remote UI  : ${URL_SCHEME}://${PI_IP}:${URL_PORT}"
+  echo "  Config File    : ${ENV_FILE}"
+  if [[ "${RASPOTIFY_STATUS}" == "pipe_active" ]]; then
+    echo "  Spotify DSP    : ACTIVE (rakdan-librespot -> ${LIBRESPOT_PIPE_PATH} -> FFT Analyzer + Beatmatched Mixer)"
   fi
-  echo "  View Logs     : sudo journalctl -u ${SERVICE_NAME} -f"
-  echo "  Restart       : sudo systemctl restart ${SERVICE_NAME}"
-  echo "  Uninstall     : curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sudo bash -s -- --uninstall"
+  echo "  View Logs      : sudo journalctl -u ${SERVICE_NAME} -u ${LIBRESPOT_SERVICE} -f"
+  echo "  Restart        : sudo systemctl restart ${LIBRESPOT_SERVICE} ${SERVICE_NAME}"
+  echo "  Uninstall      : curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sudo bash -s -- --uninstall"
   echo ""
 else
   warn "Service failed to start. Check logs with: sudo journalctl -u ${SERVICE_NAME} -n 50 --no-pager"

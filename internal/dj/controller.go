@@ -882,6 +882,12 @@ func (c *Controller) handleAnalysisResult(res AnalyzedTrack) {
 
 	if res.Err != nil {
 		c.statusMessage = fmt.Sprintf("Audio fetch failed for %s: %v", c.queue[idx].Title, res.Err)
+		if c.activeMeta == nil && c.pendingAuto {
+			// Opener failed (e.g. librespot speaker not yet activated in Spotify app) — stop
+			// cleanly so the error stays visible instead of burning through the whole queue.
+			c.pendingAuto = false
+			return
+		}
 		c.queue[idx].Played = true
 		c.scheduleNextStandby()
 		return
