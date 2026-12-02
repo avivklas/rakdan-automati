@@ -61,16 +61,39 @@ func (s *ClockedNullSink) Close() error { return nil }
 
 // ALSAOutput pipes 16-bit stereo PCM to Raspberry Pi / Linux speakers via aplay
 // without requiring CGo, enabling effortless cross-compilation to ARM64/ARMv7.
+// If the ALSA device is unavailable or aplay exits, it logs the error and falls back
+// to real-time ClockedNullSink pacing (retrying periodically) so the DJ engine and
+// Live Monitor never stall or spin at 100% CPU.
 type ALSAOutput struct {
 	Device     string
 	SampleRate int
 	Channels   int
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	pcmBuf  []byte
-	started bool
+	mu            sync.Mutex
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	stderrBuf     limitedBuffer
+	pcmBuf        []byte
+	started       bool
+	nextRetryAt   time.Time
+	fallbackPacer *ClockedNullSink
+}
+
+type limitedBuffer struct {
+	data []byte
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	const maxBytes = 1024
+	if len(b.data) < maxBytes {
+		rem := maxBytes - len(b.data)
+		if len(p) > rem {
+			b.data = append(b.data, p[:rem]...)
+		} else {
+			b.data = append(b.data, p...)
+		}
+	}
+	return len(p), nil
 }
 
 // NewALSAOutput creates an ALSA audio output sink targeting the specified ALSA device (e.g. "default", "hw:0,0").
@@ -85,9 +108,10 @@ func NewALSAOutput(device string, sampleRate, channels int) *ALSAOutput {
 		channels = DefaultChannels
 	}
 	return &ALSAOutput{
-		Device:     device,
-		SampleRate: sampleRate,
-		Channels:   channels,
+		Device:        device,
+		SampleRate:    sampleRate,
+		Channels:      channels,
+		fallbackPacer: NewClockedNullSink(sampleRate, channels, false),
 	}
 }
 
@@ -95,6 +119,10 @@ func (a *ALSAOutput) ensureStarted() error {
 	if a.started {
 		return nil
 	}
+	if !a.nextRetryAt.IsZero() && time.Now().Before(a.nextRetryAt) {
+		return fmt.Errorf("alsa device %q temporarily unavailable (retry scheduled)", a.Device)
+	}
+	a.stderrBuf.data = nil
 	cmd := exec.Command(
 		"aplay",
 		"-q",
@@ -104,11 +132,14 @@ func (a *ALSAOutput) ensureStarted() error {
 		"-r", fmt.Sprintf("%d", a.SampleRate),
 		"-D", a.Device,
 	)
+	cmd.Stderr = &a.stderrBuf
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		a.nextRetryAt = time.Now().Add(5 * time.Second)
 		return fmt.Errorf("aplay stdin pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
+		a.nextRetryAt = time.Now().Add(5 * time.Second)
 		return fmt.Errorf("start aplay on device %q: %w", a.Device, err)
 	}
 	a.cmd = cmd
@@ -117,15 +148,41 @@ func (a *ALSAOutput) ensureStarted() error {
 	return nil
 }
 
+func (a *ALSAOutput) resetLocked() {
+	if !a.started {
+		return
+	}
+	a.started = false
+	if a.stdin != nil {
+		_ = a.stdin.Close()
+		a.stdin = nil
+	}
+	if a.cmd != nil {
+		_ = a.cmd.Wait()
+		a.cmd = nil
+	}
+	msg := string(a.stderrBuf.data)
+	if msg != "" {
+		fmt.Fprintf(os.Stderr, "[audio] aplay (%s) stopped: %s (falling back to virtual clock; retrying in 5s)\n", a.Device, msg)
+	}
+	a.nextRetryAt = time.Now().Add(5 * time.Second)
+}
+
 func (a *ALSAOutput) WriteFrames(interleaved []float32) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if err := a.ensureStarted(); err != nil {
-		return err
+		a.mu.Unlock()
+		return a.fallbackPacer.WriteFrames(interleaved)
 	}
 	a.pcmBuf = Float32ToInt16Bytes(interleaved, a.pcmBuf)
 	_, err := a.stdin.Write(a.pcmBuf)
-	return err
+	if err != nil {
+		a.resetLocked()
+		a.mu.Unlock()
+		return a.fallbackPacer.WriteFrames(interleaved)
+	}
+	a.mu.Unlock()
+	return nil
 }
 
 func (a *ALSAOutput) Close() error {

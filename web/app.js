@@ -20,6 +20,7 @@
   let volumeDragging = false;
   let volumeSendTimer = null;
   let currentMuted = false;
+  let clientNoticeUntil = 0;
 
   const DEFAULT_HTTPS_CALLBACK = "https://avivklas.github.io/rakdan-automati/callback.html";
 
@@ -311,11 +312,13 @@
   }
 
   function renderTelemetry(snap) {
-    // Engine state & status
+    // Engine state & status (preserve explicit client error notices for a few seconds)
     const stateEl = $("engine-state");
     stateEl.textContent = (snap.state || "idle").toUpperCase();
     stateEl.className = `state-chip ${snap.state || "idle"}`;
-    $("status-message").textContent = snap.status_message || "";
+    if (Date.now() > clientNoticeUntil) {
+      $("status-message").textContent = snap.status_message || "";
+    }
 
     // Master VU
     const masterPct = Math.min(100, Math.round((snap.master_rms || 0) * 260));
@@ -577,7 +580,7 @@
       try {
         await postJSON(endpoint);
       } catch (err) {
-        $("status-message").textContent = err.message;
+        showNotice(err.message, 6000);
       }
     });
   };
@@ -652,17 +655,48 @@
     sendVolumeUpdate({ muted: nextMuted });
   });
 
+  function showNotice(msg, holdMs = 5000) {
+    clientNoticeUntil = Date.now() + holdMs;
+    $("status-message").textContent = msg;
+  }
+
+  function setPlaylistFeedback(msg, kind) {
+    const el = $("playlist-feedback");
+    if (!el) return;
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.textContent = msg;
+    el.className = "playlist-feedback" + (kind ? ` ${kind}` : "");
+  }
+
+  async function triggerLoadPlaylist(uri, displayName, cardEl) {
+    const label = displayName || uri;
+    setPlaylistFeedback(`Loading "${label}"...`, "");
+    showNotice(`Loading "${label}"...`, 4000);
+    if (cardEl) cardEl.classList.add("is-loading");
+    try {
+      const data = await postJSON("/api/playlist/load", { uri, mode: currentMode });
+      const count = data.track_count || 0;
+      const loadedName = data.playlist_name || label;
+      setPlaylistFeedback(`Loaded "${loadedName}" (${count} tracks) — analyzing & starting Deck A...`, "ok");
+      clientNoticeUntil = 0;
+    } catch (err) {
+      setPlaylistFeedback(err.message, "error");
+      showNotice(err.message, 8000);
+    } finally {
+      if (cardEl) cardEl.classList.remove("is-loading");
+    }
+  }
+
   // Playlist loader
   $("form-playlist").addEventListener("submit", async (e) => {
     e.preventDefault();
     const uri = $("input-playlist-uri").value.trim();
     if (!uri) return;
-    try {
-      $("status-message").textContent = "Loading playlist...";
-      await postJSON("/api/playlist/load", { uri, mode: currentMode });
-    } catch (err) {
-      $("status-message").textContent = err.message;
-    }
+    await triggerLoadPlaylist(uri, uri, null);
   });
 
   // --- My Spotify Playlists Browser ---
@@ -715,7 +749,8 @@
     const activeURI = lastSnapshot && lastSnapshot.playlist_uri ? lastSnapshot.playlist_uri : "";
     grid.innerHTML = filtered
       .map((pl) => {
-        const isActive = activeURI && (activeURI === pl.uri || activeURI.includes(pl.id));
+        const uri = pl.uri || (pl.id ? `spotify:playlist:${pl.id}` : "");
+        const isActive = activeURI && (activeURI === uri || (pl.id && activeURI.includes(pl.id)));
         const initials = (pl.name || "PL").trim().slice(0, 2).toUpperCase();
         const thumb = pl.image_url
           ? `<img class="library-thumb" src="${escapeHTML(pl.image_url)}" alt="" loading="lazy" />`
@@ -726,7 +761,7 @@
         if (pl.collaborative) tags.push(`<span class="vis-tag collab">COLLAB</span>`);
 
         return `
-          <button class="library-card${isActive ? " is-active" : ""}" data-uri="${escapeHTML(pl.uri)}" data-name="${escapeHTML(pl.name)}" type="button">
+          <button class="library-card${isActive ? " is-active" : ""}" data-uri="${escapeHTML(uri)}" data-name="${escapeHTML(pl.name)}" type="button">
             ${thumb}
             <div class="library-card-body">
               <div class="library-card-title">${escapeHTML(pl.name)}</div>
@@ -744,14 +779,12 @@
       card.addEventListener("click", async () => {
         const uri = card.dataset.uri;
         const name = card.dataset.name;
-        if (!uri) return;
-        $("input-playlist-uri").value = uri;
-        $("status-message").textContent = `Loading "${name}"...`;
-        try {
-          await postJSON("/api/playlist/load", { uri, mode: currentMode });
-        } catch (err) {
-          $("status-message").textContent = err.message;
+        if (!uri) {
+          setPlaylistFeedback("This playlist has no Spotify URI or ID.", "error");
+          return;
         }
+        $("input-playlist-uri").value = uri;
+        await triggerLoadPlaylist(uri, name, card);
       });
     });
   }
@@ -806,13 +839,8 @@
   });
 
   $("btn-load-demo").addEventListener("click", async () => {
-    try {
-      $("status-message").textContent = "Loading built-in Demo Party Set...";
-      $("auth-panel").classList.add("hidden");
-      await postJSON("/api/playlist/load", { uri: "demo:party", mode: currentMode });
-    } catch (err) {
-      $("status-message").textContent = err.message;
-    }
+    $("auth-panel").classList.add("hidden");
+    await triggerLoadPlaylist("demo:party", "Demo Electronic Party Set", null);
   });
 
   // Playback mode selector
@@ -824,7 +852,7 @@
       try {
         await postJSON("/api/mode", { mode });
       } catch (err) {
-        $("status-message").textContent = err.message;
+        showNotice(err.message, 6000);
       }
     });
   });

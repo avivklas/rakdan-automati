@@ -33,6 +33,7 @@ const DefaultHTTPSCallbackURL = "https://avivklas.github.io/rakdan-automati/call
 var defaultScopes = []string{
 	spotifyauth.ScopePlaylistReadPrivate,
 	spotifyauth.ScopePlaylistReadCollaborative,
+	spotifyauth.ScopeUserReadPrivate,
 	spotifyauth.ScopeUserReadPlaybackState,
 	spotifyauth.ScopeUserModifyPlaybackState,
 	spotifyauth.ScopeUserReadCurrentlyPlaying,
@@ -456,9 +457,21 @@ type apiTrackObj struct {
 }
 
 type apiPlaylistEntry struct {
-	IsLocal bool         `json:"is_local"`
-	Item    *apiTrackObj `json:"item"`  // Spotify Feb 2026+ Web API
-	Track   *apiTrackObj `json:"track"` // Legacy Spotify Web API
+	IsLocal bool            `json:"is_local"`
+	Item    json.RawMessage `json:"item"`  // Spotify Feb 2026+ Web API (object or null)
+	Track   json.RawMessage `json:"track"` // Legacy object OR Feb 2026 boolean flag
+}
+
+func decodeTrackObj(raw json.RawMessage) *apiTrackObj {
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var tr apiTrackObj
+	if err := json.Unmarshal(raw, &tr); err != nil {
+		return nil
+	}
+	return &tr
 }
 
 type apiPlaylistItemsPage struct {
@@ -571,10 +584,14 @@ func (m *Manager) ListUserPlaylists(ctx context.Context) ([]dj.PlaylistSummary, 
 				trackCount = pl.Tracks.Total
 			}
 
+			plURI := pl.URI
+			if plURI == "" && pl.ID != "" {
+				plURI = "spotify:playlist:" + pl.ID
+			}
 			isPublic := pl.Public != nil && *pl.Public
 			playlists = append(playlists, dj.PlaylistSummary{
 				ID:            pl.ID,
-				URI:           pl.URI,
+				URI:           plURI,
 				Name:          pl.Name,
 				Owner:         owner,
 				TrackCount:    trackCount,
@@ -620,9 +637,9 @@ func (m *Manager) FetchPlaylist(ctx context.Context, playlistRef string) (string
 	var tracks []dj.PlaylistTrack
 	appendEntries := func(entries []apiPlaylistEntry) {
 		for _, entry := range entries {
-			tr := entry.Item
+			tr := decodeTrackObj(entry.Item)
 			if tr == nil {
-				tr = entry.Track
+				tr = decodeTrackObj(entry.Track)
 			}
 			if tr == nil || tr.ID == "" {
 				continue
@@ -663,9 +680,10 @@ func (m *Manager) FetchPlaylist(ctx context.Context, playlistRef string) (string
 		totalExpected = embeddedPage.Total
 	}
 
-	// Fetch remaining pages (or all pages if not embedded) using /items (Feb 2026+) with fallback to /tracks.
+	// Fetch remaining pages (or all pages if not embedded) using /items (Feb 2026+, max limit=50)
+	// with fallback to legacy /tracks.
 	if totalExpected == 0 || startOffset < totalExpected {
-		const pageLimit = 100
+		const pageLimit = 50
 		itemsSubpath := "items"
 		for offset := startOffset; ; offset += pageLimit {
 			endpoint := fmt.Sprintf("%s/playlists/%s/%s?limit=%d&offset=%d", base, url.PathEscape(string(playlistID)), itemsSubpath, pageLimit, offset)

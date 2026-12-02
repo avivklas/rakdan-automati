@@ -293,15 +293,17 @@ func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
 		name = "Demo Electronic Party Set"
 		tracks = audio.DemoPartyPlaylist()
 	} else {
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
 		name, tracks, err = s.spotify.FetchPlaylist(ctx, uri)
 		if err != nil {
+			log.Printf("[playlist] load %q failed: %v", uri, err)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
 
+	log.Printf("[playlist] loaded %q (%s) with %d tracks (mode=%s)", name, uri, len(tracks), mode)
 	err = s.controller.SendCommand(r.Context(), dj.Command{
 		Type:         dj.CmdLoadPlaylist,
 		PlaylistName: name,
@@ -310,6 +312,7 @@ func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
 		Mode:         mode,
 	})
 	if err != nil {
+		log.Printf("[playlist] controller rejected %q: %v", name, err)
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}

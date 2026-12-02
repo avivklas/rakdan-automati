@@ -133,9 +133,8 @@ func TestListUserPlaylistsPrivateAndPublic(t *testing.T) {
 					"images":        []map[string]any{{"url": "https://i.scdn.co/image/priv", "width": 300, "height": 300}},
 				},
 				{
-					// Legacy schema uses "tracks".
+					// Legacy schema uses "tracks", and omit "uri" to test URI fallback synthesis.
 					"id":            "pub456",
-					"uri":           "spotify:playlist:pub456",
 					"name":          "Friday Collab Club",
 					"public":        true,
 					"collaborative": true,
@@ -163,13 +162,14 @@ func TestListUserPlaylistsPrivateAndPublic(t *testing.T) {
 	if list[0].ID != "priv123" || list[0].Public || list[0].TrackCount != 34 || list[0].Owner != "Aviv" || list[0].ImageURL != "https://i.scdn.co/image/priv" {
 		t.Errorf("unexpected Feb 2026 private playlist entry: %+v", list[0])
 	}
-	if list[1].ID != "pub456" || !list[1].Public || !list[1].Collaborative || list[1].TrackCount != 52 {
+	if list[1].ID != "pub456" || list[1].URI != "spotify:playlist:pub456" || !list[1].Public || !list[1].Collaborative || list[1].TrackCount != 52 {
 		t.Errorf("unexpected legacy collaborative playlist entry: %+v", list[1])
 	}
 }
 
 func TestFetchPlaylistFeb2026AndLegacy(t *testing.T) {
-	// Feb 2026+ schema: GET /playlists/{id} + GET /playlists/{id}/items with `item` wrapper
+	// Feb 2026+ schema: GET /playlists/{id} + GET /playlists/{id}/items with `item` wrapper,
+	// boolean `track: true` marker, and strict max limit=50.
 	mock2026 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -181,6 +181,7 @@ func TestFetchPlaylistFeb2026AndLegacy(t *testing.T) {
 					"total": 2,
 					"items": []map[string]any{
 						{
+							"track": true,
 							"item": map[string]any{
 								"id":          "trk1",
 								"uri":         "spotify:track:trk1",
@@ -194,12 +195,20 @@ func TestFetchPlaylistFeb2026AndLegacy(t *testing.T) {
 				},
 			})
 		case "/playlists/pl2026/items":
+			if gotLimit := r.URL.Query().Get("limit"); gotLimit != "50" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"status": 400, "message": "Invalid limit, max 50"},
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"total":  2,
 				"offset": 1,
-				"limit":  100,
+				"limit":  50,
 				"items": []map[string]any{
 					{
+						"track": true,
 						"item": map[string]any{
 							"id":          "trk2",
 							"uri":         "spotify:track:trk2",

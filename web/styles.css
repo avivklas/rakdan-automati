@@ -1015,6 +1015,35 @@ body {
   color: var(--text-primary);
 }
 
+/* Playlist Load Feedback Banner */
+.playlist-feedback {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 0.8rem;
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.playlist-feedback.ok {
+  background: rgba(56, 178, 114, 0.12);
+  border-color: rgba(56, 178, 114, 0.35);
+  color: #8ee5b6;
+}
+
+.playlist-feedback.error {
+  background: rgba(220, 92, 87, 0.14);
+  border-color: rgba(220, 92, 87, 0.45);
+  color: #f49c98;
+}
+
+.library-card.is-loading {
+  opacity: 0.65;
+  pointer-events: none;
+  border-color: var(--deck-a);
+}
+
 /* Spotify Playlist Library Browser */
 .library-browser {
   margin-bottom: 16px;
