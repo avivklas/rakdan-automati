@@ -26,6 +26,7 @@ type Server struct {
 	controller *dj.Controller
 	spotify    *spotifyclient.Manager
 	monitor    *audio.MonitorHub
+	sysVol     audio.SystemVolumeController
 	mux        *http.ServeMux
 	upgrader   websocket.Upgrader
 }
@@ -46,6 +47,11 @@ func New(controller *dj.Controller, sp *spotifyclient.Manager, monitor *audio.Mo
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetSystemVolume attaches the Raspberry Pi / host OS hardware mixer volume controller.
+func (s *Server) SetSystemVolume(sv audio.SystemVolumeController) {
+	s.sysVol = sv
 }
 
 // Handler returns the root http.Handler.
@@ -84,13 +90,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/playlist/play-track", s.handlePlayTrack)
 	s.mux.HandleFunc("/api/mode", s.handleSetMode)
 
-	// Immediate DJ transport controls.
+	// Immediate DJ transport controls & Raspberry Pi system hardware volume.
 	s.mux.HandleFunc("/api/control/play", s.handleControl(dj.CmdPlay))
 	s.mux.HandleFunc("/api/control/pause", s.handleControl(dj.CmdPause))
 	s.mux.HandleFunc("/api/control/skip", s.handleControl(dj.CmdSkip))
 	s.mux.HandleFunc("/api/control/mix-now", s.handleControl(dj.CmdMixNow))
 	s.mux.HandleFunc("/api/control/stop", s.handleControl(dj.CmdStop))
 	s.mux.HandleFunc("/api/control/volume", s.handleSetVolume)
+	s.mux.HandleFunc("/api/system/volume", s.handleSystemVolume)
 
 	// Live telemetry WebSocket & live WAV audio monitor.
 	s.mux.HandleFunc("/ws/telemetry", s.handleTelemetryWS)
@@ -476,6 +483,61 @@ func (s *Server) handleSetVolume(w http.ResponseWriter, r *http.Request) {
 		"master_volume": snap.MasterVolume,
 		"muted":         snap.Muted,
 	})
+}
+
+type systemVolumeRequest struct {
+	VolumePercent *int  `json:"volume_percent"`
+	Muted         *bool `json:"muted"`
+}
+
+func (s *Server) handleSystemVolume(w http.ResponseWriter, r *http.Request) {
+	if s.sysVol == nil {
+		writeJSON(w, http.StatusOK, dj.SystemVolumeStatus{Available: false})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		writeJSON(w, http.StatusOK, s.sysVol.Refresh(ctx))
+
+	case http.MethodPost:
+		var req systemVolumeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		if req.VolumePercent == nil && req.Muted == nil {
+			writeError(w, http.StatusBadRequest, "volume_percent or muted is required")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer cancel()
+
+		var (
+			st  dj.SystemVolumeStatus
+			err error
+		)
+		if req.VolumePercent != nil {
+			st, err = s.sysVol.SetVolume(ctx, *req.VolumePercent)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		if req.Muted != nil {
+			st, err = s.sysVol.SetMuted(ctx, *req.Muted)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, st)
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }
 
 func (s *Server) handleControl(cmdType dj.CommandType) http.HandlerFunc {

@@ -938,8 +938,33 @@ body {
   transition: width 50ms linear, opacity 120ms ease;
 }
 
+.volume-fill.sys-fill {
+  background: linear-gradient(90deg, #2fb4b8 0%, #58d5d8 75%, #e89b3c 100%);
+}
+
 .volume-fill.is-muted {
   opacity: 0.25;
+}
+
+.sys-control-tag {
+  font-size: 0.64rem;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 2px 6px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-volume-row.is-unavailable {
+  opacity: 0.48;
+}
+
+.sys-volume-row.is-unavailable .volume-slider {
+  cursor: not-allowed;
 }
 
 .volume-slider {

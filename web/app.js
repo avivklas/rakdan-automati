@@ -449,6 +449,9 @@
     if (!volumeDragging && typeof snap.master_volume === "number") {
       syncVolumeUI(snap.master_volume, Boolean(snap.muted));
     }
+    if (!sysVolumeDragging && snap.system_volume) {
+      syncSystemVolumeUI(snap.system_volume);
+    }
 
     // MixPlan summary
     const plan = snap.current_plan;
@@ -710,6 +713,116 @@
     syncVolumeUI(vol01, nextMuted);
     sendVolumeUpdate({ muted: nextMuted });
   });
+
+  // Raspberry Pi Machine (ALSA / PipeWire / PulseAudio) System Volume controls
+  let sysVolumeDragging = false;
+  let sysVolumeSendTimer = null;
+  let currentSysMuted = false;
+  let sysVolumeAvailable = false;
+
+  function syncSystemVolumeUI(sv) {
+    const row = $("sys-volume-row");
+    const slider = $("input-sys-volume");
+    const fill = $("sys-volume-fill");
+    const valEl = $("sys-volume-value");
+    const muteBtn = $("btn-sys-mute");
+    const ctrlEl = $("sys-vol-control");
+    if (!row || !slider) return;
+
+    const avail = Boolean(sv && sv.available);
+    sysVolumeAvailable = avail;
+    row.classList.toggle("is-unavailable", !avail);
+    slider.disabled = !avail;
+    if (muteBtn) muteBtn.disabled = !avail;
+
+    if (!avail) {
+      if (ctrlEl) ctrlEl.classList.add("hidden");
+      if (fill) fill.style.width = "0%";
+      if (valEl) {
+        valEl.textContent = "N/A";
+        valEl.classList.remove("is-muted");
+      }
+      row.title = "No ALSA / PipeWire / PulseAudio hardware mixer detected on this host";
+      return;
+    }
+
+    row.title = `Hardware mixer: ${sv.control || sv.backend || "system"}`;
+    if (ctrlEl) {
+      if (sv.control) {
+        ctrlEl.textContent = sv.control;
+        ctrlEl.classList.remove("hidden");
+      } else {
+        ctrlEl.classList.add("hidden");
+      }
+    }
+
+    const pct = Math.round(Math.min(100, Math.max(0, Number(sv.volume_percent) || 0)));
+    currentSysMuted = Boolean(sv.muted);
+    slider.value = String(pct);
+    if (fill) {
+      fill.style.width = `${pct}%`;
+      fill.classList.toggle("is-muted", currentSysMuted || pct === 0);
+    }
+    if (valEl) {
+      valEl.textContent = currentSysMuted ? "MUTE" : `${pct}%`;
+      valEl.classList.toggle("is-muted", currentSysMuted);
+    }
+    if (muteBtn) {
+      muteBtn.setAttribute("aria-pressed", String(currentSysMuted));
+      muteBtn.classList.toggle("is-muted", currentSysMuted);
+      $("icon-sys-vol-on").classList.toggle("hidden", currentSysMuted || pct === 0);
+      $("icon-sys-vol-muted").classList.toggle("hidden", !(currentSysMuted || pct === 0));
+    }
+  }
+
+  async function sendSystemVolumeUpdate(payload) {
+    try {
+      const updated = await postJSON("/api/system/volume", payload);
+      if (updated && typeof updated.available === "boolean" && !sysVolumeDragging) {
+        syncSystemVolumeUI(updated);
+      }
+    } catch (err) {
+      showNotice(err.message, 5000);
+    }
+  }
+
+  const sysSlider = $("input-sys-volume");
+  if (sysSlider) {
+    sysSlider.addEventListener("pointerdown", () => { sysVolumeDragging = true; });
+    sysSlider.addEventListener("pointerup", () => { sysVolumeDragging = false; });
+    sysSlider.addEventListener("pointercancel", () => { sysVolumeDragging = false; });
+    sysSlider.addEventListener("input", () => {
+      if (!sysVolumeAvailable) return;
+      const pct = Math.round(Number(sysSlider.value));
+      syncSystemVolumeUI({ available: true, volume_percent: pct, muted: pct === 0, control: $("sys-vol-control").textContent });
+      if (!sysVolumeSendTimer) {
+        sysVolumeSendTimer = setTimeout(() => {
+          sysVolumeSendTimer = null;
+          sendSystemVolumeUpdate({ volume_percent: Math.round(Number(sysSlider.value)) });
+        }, 80);
+      }
+    });
+    sysSlider.addEventListener("change", () => {
+      sysVolumeDragging = false;
+      clearTimeout(sysVolumeSendTimer);
+      sysVolumeSendTimer = null;
+      if (!sysVolumeAvailable) return;
+      const pct = Math.round(Number(sysSlider.value));
+      syncSystemVolumeUI({ available: true, volume_percent: pct, muted: pct === 0, control: $("sys-vol-control").textContent });
+      sendSystemVolumeUpdate({ volume_percent: pct });
+    });
+  }
+
+  const sysMuteBtn = $("btn-sys-mute");
+  if (sysMuteBtn) {
+    sysMuteBtn.addEventListener("click", () => {
+      if (!sysVolumeAvailable) return;
+      const nextMuted = !currentSysMuted;
+      const pct = Math.round(Number(sysSlider.value));
+      syncSystemVolumeUI({ available: true, volume_percent: pct, muted: nextMuted, control: $("sys-vol-control").textContent });
+      sendSystemVolumeUpdate({ muted: nextMuted });
+    });
+  }
 
   function showNotice(msg, holdMs = 5000) {
     clientNoticeUntil = Date.now() + holdMs;

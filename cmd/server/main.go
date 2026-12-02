@@ -27,6 +27,8 @@ func main() {
 		addr          = flag.String("addr", envOrDefault("RAKDAN_ADDR", "AUTODJ_ADDR", ":8080"), "HTTP listen address (e.g. :8080)")
 		outputMode    = flag.String("output", envOrDefault("RAKDAN_OUTPUT", "AUTODJ_OUTPUT", "null"), "Audio output backend: 'alsa' (Raspberry Pi speakers) or 'null' (headless/browser monitor)")
 		alsaDevice    = flag.String("alsa-device", envOrDefault("RAKDAN_ALSA_DEVICE", "AUTODJ_ALSA_DEVICE", "default"), "ALSA output device when -output=alsa")
+		alsaCard      = flag.String("alsa-card", envOrDefault("RAKDAN_ALSA_CARD", "AUTODJ_ALSA_CARD", ""), "Optional ALSA card index/name for Raspberry Pi system volume (empty auto-detects)")
+		alsaControl   = flag.String("alsa-control", envOrDefault("RAKDAN_ALSA_CONTROL", "AUTODJ_ALSA_CONTROL", ""), "Optional ALSA mixer control name for system volume (e.g. Headphone, PCM, Master)")
 		librespotPipe = flag.String("librespot-pipe", envOrDefault("RAKDAN_LIBRESPOT_PIPE", "AUTODJ_LIBRESPOT_PIPE", ""), "Path to librespot raw PCM FIFO pipe (librespot --backend pipe)")
 		alsaLoopback  = flag.String("alsa-loopback", envOrDefault("RAKDAN_ALSA_LOOPBACK", "AUTODJ_ALSA_LOOPBACK", ""), "ALSA loopback capture device (e.g. hw:Loopback,1,0)")
 		localAudioDir = flag.String("local-dir", envOrDefault("RAKDAN_LOCAL_DIR", "AUTODJ_LOCAL_DIR", ""), "Optional local folder containing .wav/.mp3/.flac tracks")
@@ -89,20 +91,26 @@ func main() {
 		Recorder: recorder,
 	}
 
-	// 3. Instantiate core concurrent goroutines: AnalysisWorker, AudioMixer, SpotifyManager, DJController.
+	// 3. Instantiate core concurrent goroutines: AnalysisWorker, AudioMixer, SpotifyManager, SystemVolume, DJController.
 	analyzer := audio.NewAnalyzer()
 	worker := audio.NewAnalysisWorker(source, analyzer)
 	mixer := audio.NewAudioMixer(audio.DefaultSampleRate, teeSink)
 	spotifyMgr := spotifyclient.NewManager(*tokenFile)
+	sysVol := audio.NewLinuxSystemVolume(*alsaCard, *alsaControl)
+	if svSt := sysVol.Status(); svSt.Available {
+		log.Printf("[audio] Raspberry Pi system mixer detected: %s (%s) @ %d%%", svSt.Control, svSt.Backend, svSt.VolumePercent)
+	}
 
 	mixerAdapter := audio.NewMixerAdapter(ctx, mixer)
 	analysisAdapter := audio.NewAnalysisAdapter(worker)
 	controller := dj.NewController(mixerAdapter, analysisAdapter, spotifyMgr)
 	preferLocalSource := *localAudioDir != "" || *librespotPipe != "" || *alsaLoopback != ""
 	controller.SetSpotifyPlayer(spotifyMgr, preferLocalSource)
+	controller.SetSystemVolumeProvider(sysVol)
 
 	go worker.Run(ctx)
 	go mixer.Run(ctx)
+	go sysVol.RunRefreshLoop(ctx, 3*time.Second)
 	go controller.Run(ctx)
 
 	if *autoDemo {
@@ -121,6 +129,7 @@ func main() {
 
 	// 4. Start embedded HTTP/HTTPS + WebSocket Remote Server.
 	srv := server.New(controller, spotifyMgr, monitorHub)
+	srv.SetSystemVolume(sysVol)
 	handler := server.WrapBasicAuth(srv.Handler(), *authUser, *authPass)
 	if *authUser != "" && *authPass != "" {
 		log.Printf("[server] Web Remote Basic Auth enabled for user %q", *authUser)

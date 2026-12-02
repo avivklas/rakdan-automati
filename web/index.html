@@ -312,6 +312,44 @@
         <span id="volume-value" class="volume-value mono">85%</span>
       </div>
 
+      <div id="sys-volume-row" class="volume-row sys-volume-row" aria-label="Raspberry Pi System Volume Control">
+        <button id="btn-sys-mute" class="btn btn-ghost btn-mute" type="button" aria-pressed="false" title="Toggle Raspberry Pi System Mute">
+          <svg id="icon-sys-vol-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect>
+            <rect x="9" y="9" width="6" height="6"></rect>
+            <line x1="9" y1="1" x2="9" y2="4"></line>
+            <line x1="15" y1="1" x2="15" y2="4"></line>
+            <line x1="9" y1="20" x2="9" y2="23"></line>
+            <line x1="15" y1="20" x2="15" y2="23"></line>
+            <line x1="20" y1="9" x2="23" y2="9"></line>
+            <line x1="20" y1="14" x2="23" y2="14"></line>
+            <line x1="1" y1="9" x2="4" y2="9"></line>
+            <line x1="1" y1="14" x2="4" y2="14"></line>
+          </svg>
+          <svg id="icon-sys-vol-muted" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <line x1="23" y1="9" x2="17" y2="15"></line>
+            <line x1="17" y1="9" x2="23" y2="15"></line>
+          </svg>
+          <span class="vol-label mono">RPI VOL</span>
+        </button>
+        <span id="sys-vol-control" class="sys-control-tag mono hidden"></span>
+        <div class="volume-slider-wrap">
+          <div id="sys-volume-fill" class="volume-fill sys-fill" style="width: 0%;"></div>
+          <input
+            id="input-sys-volume"
+            class="volume-slider"
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value="0"
+            aria-label="Raspberry Pi Machine Volume Percentage"
+          />
+        </div>
+        <span id="sys-volume-value" class="volume-value mono">--%</span>
+      </div>
+
       <div class="transport-row">
         <button id="btn-play" class="btn btn-transport btn-play" type="button">PLAY</button>
         <button id="btn-pause" class="btn btn-transport" type="button">PAUSE</button>

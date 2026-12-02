@@ -79,6 +79,11 @@ type AuthStatusProvider interface {
 	Status() AuthStatus
 }
 
+// SystemVolumeProvider supplies cached Raspberry Pi / host machine hardware volume state.
+type SystemVolumeProvider interface {
+	Status() SystemVolumeStatus
+}
+
 // SpotifyPlayer controls real full-length Spotify Premium playback via Spotify Connect
 // (e.g. Raspotify/librespot on the Raspberry Pi or any active Spotify Connect speaker).
 type SpotifyPlayer interface {
@@ -112,6 +117,7 @@ type Controller struct {
 	analyzer AnalysisScheduler
 	auth     AuthStatusProvider
 	spPlayer SpotifyPlayer
+	sysVol   SystemVolumeProvider
 
 	// preferLocalSource is true when the user explicitly configured -local-dir or librespot PCM capture.
 	preferLocalSource bool
@@ -187,6 +193,11 @@ func NewController(mixer MixerEngine, analyzer AnalysisScheduler, auth AuthStatu
 func (c *Controller) SetSpotifyPlayer(p SpotifyPlayer, preferLocalSource bool) {
 	c.spPlayer = p
 	c.preferLocalSource = preferLocalSource
+}
+
+// SetSystemVolumeProvider attaches a cached host OS hardware volume provider for telemetry.
+func (c *Controller) SetSystemVolumeProvider(p SystemVolumeProvider) {
+	c.sysVol = p
 }
 
 // SendCommand sends a command to the DJController goroutine and waits for its result.
@@ -1022,6 +1033,11 @@ func (c *Controller) buildSnapshot() TelemetrySnapshot {
 		authStatus = c.auth.Status()
 	}
 
+	var sysVolStatus SystemVolumeStatus
+	if c.sysVol != nil {
+		sysVolStatus = c.sysVol.Status()
+	}
+
 	if c.backend == BackendSpotifyConnect {
 		pos := c.spPosition
 		if c.spPlaying && !c.spLastPollAt.IsZero() {
@@ -1118,6 +1134,7 @@ func (c *Controller) buildSnapshot() TelemetrySnapshot {
 			MasterRMS:     math.Round(liveRMS*1000) / 1000,
 			MasterVolume:  math.Round(c.spVolume*1000) / 1000,
 			Muted:         c.spMuted,
+			SystemVolume:  sysVolStatus,
 			Auth:          authStatus,
 			StatusMessage: c.statusMessage,
 		}
@@ -1143,6 +1160,7 @@ func (c *Controller) buildSnapshot() TelemetrySnapshot {
 		MasterRMS:        mt.MasterRMS,
 		MasterVolume:     mt.MasterVolume,
 		Muted:            mt.Muted,
+		SystemVolume:     sysVolStatus,
 		Auth:             authStatus,
 		StatusMessage:    c.statusMessage,
 	}

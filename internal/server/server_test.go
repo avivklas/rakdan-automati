@@ -216,3 +216,56 @@ func TestTLSAndBasicAuth(t *testing.T) {
 		t.Fatalf("expected 200 with valid credentials, got %d", recOK.Code)
 	}
 }
+
+type stubSystemVolume struct {
+	st dj.SystemVolumeStatus
+}
+
+func (s *stubSystemVolume) Status() dj.SystemVolumeStatus                  { return s.st }
+func (s *stubSystemVolume) Refresh(ctx context.Context) dj.SystemVolumeStatus { return s.st }
+func (s *stubSystemVolume) SetVolume(ctx context.Context, pct int) (dj.SystemVolumeStatus, error) {
+	s.st.VolumePercent = pct
+	s.st.Muted = pct == 0
+	return s.st, nil
+}
+func (s *stubSystemVolume) SetMuted(ctx context.Context, muted bool) (dj.SystemVolumeStatus, error) {
+	s.st.Muted = muted
+	return s.st, nil
+}
+
+func TestSystemVolumeEndpoint(t *testing.T) {
+	sink := audio.NewClockedNullSink(audio.DefaultSampleRate, audio.DefaultChannels, true)
+	mixer := audio.NewAudioMixer(audio.DefaultSampleRate, sink)
+	worker := audio.NewAnalysisWorker(audio.NewSynthDemoSource(), audio.NewAnalyzer())
+	sp := spotifyclient.NewManager("")
+	ctrl := dj.NewController(audio.NewMixerAdapter(context.Background(), mixer), audio.NewAnalysisAdapter(worker), sp)
+	sv := &stubSystemVolume{st: dj.SystemVolumeStatus{Available: true, VolumePercent: 50, Control: "Headphone (card 2)", Backend: "alsa"}}
+	ctrl.SetSystemVolumeProvider(sv)
+
+	srv := New(ctrl, sp, audio.NewMonitorHub())
+	srv.SetSystemVolume(sv)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/system/volume", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/system/volume status=%d", rec.Code)
+	}
+	var got dj.SystemVolumeStatus
+	_ = json.NewDecoder(rec.Body).Decode(&got)
+	if !got.Available || got.VolumePercent != 50 || got.Control != "Headphone (card 2)" {
+		t.Fatalf("unexpected GET /api/system/volume: %+v", got)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/system/volume", strings.NewReader(`{"volume_percent":95}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("POST /api/system/volume status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var got2 dj.SystemVolumeStatus
+	_ = json.NewDecoder(rec2.Body).Decode(&got2)
+	if got2.VolumePercent != 95 || got2.Muted {
+		t.Fatalf("unexpected POST /api/system/volume: %+v", got2)
+	}
+}
