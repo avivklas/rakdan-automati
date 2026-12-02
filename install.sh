@@ -248,19 +248,23 @@ if [[ "${INSTALL_RASPOTIFY}" == "true" ]]; then
       fi
 
       # Preserve any existing Raspotify Spotify Connect credentials so the user doesn't have to re-pair.
+      # Raspotify stores credentials.json in /var/lib/raspotify (StateDirectory) or /var/cache/raspotify.
       install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${LIBRESPOT_CACHE_DIR}"
-      if [[ -f /var/cache/raspotify/credentials.json && ! -f "${LIBRESPOT_CACHE_DIR}/credentials.json" ]]; then
-        log "Migrating existing Raspotify Spotify Connect pairing into ${LIBRESPOT_CACHE_DIR}..."
-        cp /var/cache/raspotify/credentials.json "${LIBRESPOT_CACHE_DIR}/credentials.json"
-        chown "${SERVICE_USER}:${SERVICE_USER}" "${LIBRESPOT_CACHE_DIR}/credentials.json"
-        chmod 0600 "${LIBRESPOT_CACHE_DIR}/credentials.json"
-      fi
+      for OLD_CREDS in /var/lib/raspotify/credentials.json /var/cache/raspotify/credentials.json; do
+        if [[ -f "${OLD_CREDS}" && ! -f "${LIBRESPOT_CACHE_DIR}/credentials.json" ]]; then
+          log "Migrating existing Spotify Connect pairing from ${OLD_CREDS}..."
+          cp "${OLD_CREDS}" "${LIBRESPOT_CACHE_DIR}/credentials.json"
+          chown "${SERVICE_USER}:${SERVICE_USER}" "${LIBRESPOT_CACHE_DIR}/credentials.json"
+          chmod 0600 "${LIBRESPOT_CACHE_DIR}/credentials.json"
+          break
+        fi
+      done
 
       log "Installing headless Spotify PCM pipe decoder service (${LIBRESPOT_SERVICE})..."
       cat > "${LIBRESPOT_SERVICE_FILE}" <<EOF
 [Unit]
 Description=Rakdan Automati — Headless Spotify PCM Decoder (librespot)
-After=network-online.target
+After=network-online.target avahi-daemon.service dbus.service dbus-broker.service
 Wants=network-online.target
 
 [Service]
@@ -269,8 +273,9 @@ User=${SERVICE_USER}
 Group=${SERVICE_USER}
 RuntimeDirectory=rakdan-automati
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 ExecStartPre=/bin/sh -c 'test -p ${LIBRESPOT_PIPE_PATH} || mkfifo -m 0660 ${LIBRESPOT_PIPE_PATH}'
-ExecStart=${LIBRESPOT_BIN} --name "Rakdan Automati" --backend pipe --device ${LIBRESPOT_PIPE_PATH} --format S16 --bitrate 320 --initial-volume 100 --disable-gapless --cache ${LIBRESPOT_CACHE_DIR} --cache-size-limit 512M
+ExecStart=${LIBRESPOT_BIN} --name "Rakdan Automati" --backend pipe --device ${LIBRESPOT_PIPE_PATH} --format S16 --bitrate 320 --initial-volume 100 --disable-gapless --system-cache ${LIBRESPOT_CACHE_DIR} --cache ${LIBRESPOT_CACHE_DIR} --cache-size-limit 512M
 Restart=always
 RestartSec=3
 
@@ -321,6 +326,11 @@ systemctl daemon-reload
 if [[ "${RASPOTIFY_STATUS}" == "pipe_active" ]]; then
   systemctl enable "${LIBRESPOT_SERVICE}"
   systemctl restart "${LIBRESPOT_SERVICE}"
+  sleep 1
+  if ! systemctl is-active --quiet "${LIBRESPOT_SERVICE}"; then
+    warn "${LIBRESPOT_SERVICE} failed to stay active! Recent logs:"
+    journalctl -u "${LIBRESPOT_SERVICE}" -n 20 --no-pager >&2 || true
+  fi
 fi
 systemctl enable "${SERVICE_NAME}"
 systemctl restart "${SERVICE_NAME}"

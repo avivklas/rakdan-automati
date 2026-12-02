@@ -68,6 +68,7 @@ func main() {
 	}
 	if *librespotPipe != "" {
 		log.Printf("[audio] Spotify DSP pipe decoder enabled on %s (full FFT analysis + beatmatched mixing)", *librespotPipe)
+		go source.Librespot.StartPipeKeeper(ctx)
 	}
 
 	// 2. Configure OutputSink (ALSA hardware or ClockedNull + Live Browser Monitor Hub + optional WAV recorder).

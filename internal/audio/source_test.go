@@ -127,6 +127,31 @@ func TestLibrespotPipeSourceFetchAndAnalyze(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// Start the background FIFO keeper and verify an idle writer (like librespot waking up
+	// from the Spotify app) can open O_WRONLY|O_CREAT|O_TRUNC and write without deadlocking.
+	go src.StartPipeKeeper(ctx)
+	time.Sleep(120 * time.Millisecond)
+
+	idleDone := make(chan error, 1)
+	go func() {
+		wf, err := os.OpenFile(fifo, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o660)
+		if err != nil {
+			idleDone <- err
+			return
+		}
+		_, err = wf.Write(make([]byte, 4096))
+		_ = wf.Close()
+		idleDone <- err
+	}()
+	select {
+	case err := <-idleDone:
+		if err != nil {
+			t.Fatalf("idle FIFO write failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("idle FIFO writer deadlocked — StartPipeKeeper did not keep FIFO open")
+	}
+
 	gotBuf, err := src.FetchPCM(ctx, track)
 	if err != nil {
 		t.Fatalf("FetchPCM over FIFO failed: %v", err)

@@ -43,12 +43,106 @@ type LibrespotCaptureSource struct {
 	SampleRate      int
 	Channels        int
 
-	mu      sync.Mutex
-	volInit bool
+	mu          sync.Mutex
+	volInit     bool
+	capturing   bool
+	keeperFile  *os.File
+	keeperStat  os.FileInfo
+	keeperStop  chan struct{}
 }
 
 func (s *LibrespotCaptureSource) Configured() bool {
 	return s.PipePath != "" || s.ALSALoopDevice != ""
+}
+
+// StartPipeKeeper keeps the librespot FIFO open for reading and drains idle bytes
+// whenever FetchPCM is not actively capturing a track. Without an active reader on
+// the FIFO, librespot's pipe backend blocks inside open(O_WRONLY) when a user selects
+// the device in Spotify Connect, causing it to freeze or disappear from Spotify.
+func (s *LibrespotCaptureSource) StartPipeKeeper(ctx context.Context) {
+	if s.PipePath == "" {
+		return
+	}
+	drain := make([]byte, 32768)
+	lastStatCheck := time.Time{}
+
+	for {
+		select {
+		case <-ctx.Done():
+			s.mu.Lock()
+			if s.keeperFile != nil {
+				_ = s.keeperFile.Close()
+				s.keeperFile = nil
+				s.keeperStat = nil
+			}
+			s.mu.Unlock()
+			return
+		default:
+		}
+
+		s.mu.Lock()
+		if s.capturing {
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+			continue
+		}
+
+		// Periodically verify FIFO still exists and has the same inode (e.g. after service restart).
+		if s.keeperFile == nil || time.Since(lastStatCheck) >= 2*time.Second {
+			lastStatCheck = time.Now()
+			st, err := os.Stat(s.PipePath)
+			if err != nil {
+				if s.keeperFile != nil {
+					_ = s.keeperFile.Close()
+					s.keeperFile = nil
+					s.keeperStat = nil
+				}
+				s.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(500 * time.Millisecond):
+				}
+				continue
+			}
+			if s.keeperFile == nil || s.keeperStat == nil || !os.SameFile(s.keeperStat, st) {
+				if s.keeperFile != nil {
+					_ = s.keeperFile.Close()
+					s.keeperFile = nil
+				}
+				if f, oerr := os.OpenFile(s.PipePath, os.O_RDWR|syscall.O_NONBLOCK, 0); oerr == nil {
+					s.keeperFile = f
+					s.keeperStat = st
+				}
+			}
+		}
+
+		f := s.keeperFile
+		if f == nil {
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+			continue
+		}
+
+		// Drain any unexpected idle audio bytes while holding the lock briefly.
+		_ = f.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+		_, _ = f.Read(drain)
+		s.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func (s *LibrespotCaptureSource) pickPipeDevice(devices []dj.SpotifyDevice) *dj.SpotifyDevice {
@@ -139,19 +233,40 @@ func (s *LibrespotCaptureSource) FetchPCM(ctx context.Context, track dj.Playlist
 
 func (s *LibrespotCaptureSource) fetchFromPipe(ctx context.Context, track dj.PlaylistTrack, targetFrames, sr, ch int) (*Buffer, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.capturing = true
+	defer func() {
+		s.capturing = false
+		s.mu.Unlock()
+	}()
 
-	if _, err := os.Stat(s.PipePath); err != nil {
+	st, err := os.Stat(s.PipePath)
+	if err != nil {
 		return nil, fmt.Errorf("librespot PCM pipe %q not found: %w", s.PipePath, err)
 	}
 
-	// Open FIFO O_RDWR|O_NONBLOCK so Go's runtime netpoller supports SetReadDeadline cleanly
-	// without ever blocking indefinitely if librespot has not opened the write end yet.
-	f, err := os.OpenFile(s.PipePath, os.O_RDWR|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open librespot pipe %q: %w", s.PipePath, err)
+	// Reuse keeper's live FIFO descriptor if valid and same inode, else open fresh O_RDWR|O_NONBLOCK.
+	var f *os.File
+	closeLocal := false
+	if s.keeperFile != nil && s.keeperStat != nil && os.SameFile(s.keeperStat, st) {
+		f = s.keeperFile
+	} else {
+		opened, oerr := os.OpenFile(s.PipePath, os.O_RDWR|syscall.O_NONBLOCK, 0)
+		if oerr != nil {
+			return nil, fmt.Errorf("open librespot pipe %q: %w", s.PipePath, oerr)
+		}
+		if s.keeperFile != nil {
+			_ = s.keeperFile.Close()
+			s.keeperFile = opened
+			s.keeperStat = st
+			f = opened
+		} else {
+			f = opened
+			closeLocal = true
+		}
 	}
-	defer f.Close()
+	if closeLocal {
+		defer f.Close()
+	}
 
 	// Drain any stale leftover bytes from a previous track before triggering the new track.
 	drainBuf := make([]byte, 32768)
