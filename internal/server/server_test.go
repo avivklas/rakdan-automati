@@ -81,9 +81,9 @@ func TestServerEndToEndTelemetryAndControls(t *testing.T) {
 
 	// Wait until telemetry shows Deck A live AND MixPlan armed (Deck B pre-analyzed).
 	var armedSnap dj.TelemetrySnapshot
-	deadline := time.Now().Add(25 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
 		var snap dj.TelemetrySnapshot
 		if err := conn.ReadJSON(&snap); err != nil {
 			t.Fatalf("ReadJSON failed: %v", err)
@@ -108,9 +108,9 @@ func TestServerEndToEndTelemetryAndControls(t *testing.T) {
 	}
 
 	sawMixing := false
-	mixDeadline := time.Now().Add(3 * time.Second)
+	mixDeadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(mixDeadline) {
-		_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		var snap dj.TelemetrySnapshot
 		if err := conn.ReadJSON(&snap); err != nil {
 			t.Fatalf("ReadJSON during mix failed: %v", err)

@@ -586,7 +586,7 @@ func (s *Server) handleTelemetryWS(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(4 * time.Second))
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(snap); err != nil {
 				return
 			}
