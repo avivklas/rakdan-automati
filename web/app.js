@@ -17,6 +17,9 @@
   let librarySearch = "";
   let lastAuthKey = "";
   let lastRenderedLibraryURI = "";
+  let volumeDragging = false;
+  let volumeSendTimer = null;
+  let currentMuted = false;
 
   const DEFAULT_HTTPS_CALLBACK = "https://avivklas.github.io/rakdan-automati/callback.html";
 
@@ -386,6 +389,11 @@
     const xf = Math.min(1, Math.max(0, snap.crossfader || 0));
     $("xfader-thumb").style.left = `calc(${(xf * 100).toFixed(1)}% - ${(xf * 36).toFixed(1)}px)`;
 
+    // Master Volume & Mute sync (skip slider thumb update while user is actively dragging)
+    if (!volumeDragging && typeof snap.master_volume === "number") {
+      syncVolumeUI(snap.master_volume, Boolean(snap.muted));
+    }
+
     // MixPlan summary
     const plan = snap.current_plan;
     if (snap.state === "mixing" && plan) {
@@ -577,6 +585,72 @@
   bindControl("btn-pause", "/api/control/pause");
   bindControl("btn-mix-now", "/api/control/mix-now");
   bindControl("btn-skip", "/api/control/skip");
+
+  // Master Volume & Mute controls
+  function syncVolumeUI(vol01, muted) {
+    const pct = Math.round(Math.min(1, Math.max(0, vol01)) * 100);
+    currentMuted = Boolean(muted);
+    const slider = $("input-master-volume");
+    const fill = $("volume-fill");
+    const valEl = $("volume-value");
+    const muteBtn = $("btn-mute");
+
+    if (slider) slider.value = String(pct);
+    if (fill) {
+      fill.style.width = `${pct}%`;
+      fill.classList.toggle("is-muted", currentMuted || pct === 0);
+    }
+    if (valEl) {
+      valEl.textContent = currentMuted ? "MUTE" : `${pct}%`;
+      valEl.classList.toggle("is-muted", currentMuted);
+    }
+    if (muteBtn) {
+      muteBtn.setAttribute("aria-pressed", String(currentMuted));
+      muteBtn.classList.toggle("is-muted", currentMuted);
+      $("icon-vol-on").classList.toggle("hidden", currentMuted || pct === 0);
+      $("icon-vol-muted").classList.toggle("hidden", !(currentMuted || pct === 0));
+    }
+  }
+
+  async function sendVolumeUpdate(payload) {
+    try {
+      await postJSON("/api/control/volume", payload);
+    } catch (err) {
+      $("status-message").textContent = err.message;
+    }
+  }
+
+  const volSlider = $("input-master-volume");
+  if (volSlider) {
+    volSlider.addEventListener("pointerdown", () => { volumeDragging = true; });
+    volSlider.addEventListener("pointerup", () => { volumeDragging = false; });
+    volSlider.addEventListener("pointercancel", () => { volumeDragging = false; });
+    volSlider.addEventListener("input", () => {
+      const vol01 = Number(volSlider.value) / 100;
+      syncVolumeUI(vol01, vol01 === 0 ? true : false);
+      if (!volumeSendTimer) {
+        volumeSendTimer = setTimeout(() => {
+          volumeSendTimer = null;
+          sendVolumeUpdate({ volume: Number(volSlider.value) / 100 });
+        }, 65);
+      }
+    });
+    volSlider.addEventListener("change", () => {
+      volumeDragging = false;
+      clearTimeout(volumeSendTimer);
+      volumeSendTimer = null;
+      const vol01 = Number(volSlider.value) / 100;
+      syncVolumeUI(vol01, vol01 === 0 ? true : false);
+      sendVolumeUpdate({ volume: vol01 });
+    });
+  }
+
+  $("btn-mute").addEventListener("click", () => {
+    const nextMuted = !currentMuted;
+    const vol01 = Number($("input-master-volume").value) / 100;
+    syncVolumeUI(vol01, nextMuted);
+    sendVolumeUpdate({ muted: nextMuted });
+  });
 
   // Playlist loader
   $("form-playlist").addEventListener("submit", async (e) => {

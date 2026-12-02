@@ -204,3 +204,35 @@ func TestWAVRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestAudioMixerMasterVolumeAndMute(t *testing.T) {
+	buf := NewBuffer(DefaultSampleRate, 2, DefaultSampleRate*2)
+	for i := 0; i < buf.NumFrames(); i++ {
+		v := float32(0.5 * math.Sin(2.0*math.Pi*440.0*float64(i)/DefaultSampleRate))
+		buf.Samples[i*2] = v
+		buf.Samples[i*2+1] = v
+	}
+
+	mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, 2, true))
+	mixer.LoadDeck(dj.DeckA, dj.TrackMetadata{ID: "tone", BPM: 120, Duration: 2 * time.Second}, buf, 0, true)
+
+	// Full volume should produce non-zero master RMS.
+	mixer.SetMasterVolume(1.0)
+	for i := 0; i < 10; i++ {
+		mixer.RenderBlock(mixerBlockFrames)
+	}
+	fullRMS := mixer.Telemetry().MasterRMS
+	if fullRMS < 0.2 {
+		t.Fatalf("expected audible RMS at volume 1.0, got %f", fullRMS)
+	}
+
+	// Muting should smoothly slew master RMS down to silence while preserving saved volume.
+	mixer.SetMuted(true)
+	for i := 0; i < 12; i++ {
+		mixer.RenderBlock(mixerBlockFrames)
+	}
+	tel := mixer.Telemetry()
+	if !tel.Muted || tel.MasterVolume != 1.0 || tel.MasterRMS > 0.005 {
+		t.Fatalf("expected silent muted telemetry with preserved volume=1.0, got %+v", tel)
+	}
+}

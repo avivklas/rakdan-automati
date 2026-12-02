@@ -829,6 +829,112 @@ body {
   background: #14171c;
 }
 
+/* Master Volume Bar */
+.volume-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.btn-mute {
+  padding: 6px 10px;
+  flex-shrink: 0;
+}
+
+.btn-mute.is-muted {
+  color: #f08a86;
+  border-color: rgba(220, 92, 87, 0.45);
+  background: rgba(220, 92, 87, 0.12);
+}
+
+.vol-label {
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+}
+
+.volume-slider-wrap {
+  position: relative;
+  flex: 1;
+  height: 24px;
+  display: flex;
+  align-items: center;
+}
+
+.volume-slider-wrap::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 6px;
+  border-radius: 3px;
+  background: #252b34;
+  pointer-events: none;
+}
+
+.volume-fill {
+  position: absolute;
+  left: 0;
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--signal-green) 0%, var(--deck-a) 82%, var(--signal-red) 100%);
+  pointer-events: none;
+  transition: width 50ms linear, opacity 120ms ease;
+}
+
+.volume-fill.is-muted {
+  opacity: 0.25;
+}
+
+.volume-slider {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  background: transparent;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
+
+.volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #e4e8ef 0%, #9aa4b2 100%);
+  border: 1px solid rgba(0, 0, 0, 0.45);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+
+.volume-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #e4e8ef 0%, #9aa4b2 100%);
+  border: 1px solid rgba(0, 0, 0, 0.45);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+
+.volume-value {
+  min-width: 44px;
+  text-align: right;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.volume-value.is-muted {
+  color: #f08a86;
+}
+
 .transport-row {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

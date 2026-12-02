@@ -87,6 +87,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/control/skip", s.handleControl(dj.CmdSkip))
 	s.mux.HandleFunc("/api/control/mix-now", s.handleControl(dj.CmdMixNow))
 	s.mux.HandleFunc("/api/control/stop", s.handleControl(dj.CmdStop))
+	s.mux.HandleFunc("/api/control/volume", s.handleSetVolume)
 
 	// Live telemetry WebSocket & live WAV audio monitor.
 	s.mux.HandleFunc("/ws/telemetry", s.handleTelemetryWS)
@@ -340,6 +341,41 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "mode": mode})
+}
+
+type setVolumeRequest struct {
+	Volume *float64 `json:"volume"`
+	Muted  *bool    `json:"muted"`
+}
+
+func (s *Server) handleSetVolume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req setVolumeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if req.Volume == nil && req.Muted == nil {
+		writeError(w, http.StatusBadRequest, "volume or muted is required")
+		return
+	}
+	if err := s.controller.SendCommand(r.Context(), dj.Command{
+		Type:   dj.CmdSetVolume,
+		Volume: req.Volume,
+		Muted:  req.Muted,
+	}); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	snap := s.controller.Snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"master_volume": snap.MasterVolume,
+		"muted":         snap.Muted,
+	})
 }
 
 func (s *Server) handleControl(cmdType dj.CommandType) http.HandlerFunc {

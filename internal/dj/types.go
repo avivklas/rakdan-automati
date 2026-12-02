@@ -164,6 +164,8 @@ type TelemetrySnapshot struct {
 	CurrentPlan   *MixPlan        `json:"current_plan,omitempty"`
 	Queue         []PlaylistTrack `json:"queue"`
 	MasterRMS     float64         `json:"master_rms"`
+	MasterVolume  float64         `json:"master_volume"`
+	Muted         bool            `json:"muted"`
 	Auth          AuthStatus      `json:"auth"`
 	StatusMessage string          `json:"status_message,omitempty"`
 }
@@ -178,6 +180,7 @@ const (
 	CmdMixNow       CommandType = "mix_now"
 	CmdLoadPlaylist CommandType = "load_playlist"
 	CmdSetMode      CommandType = "set_mode"
+	CmdSetVolume    CommandType = "set_volume"
 	CmdStop         CommandType = "stop"
 )
 
@@ -188,5 +191,7 @@ type Command struct {
 	PlaylistURI  string
 	Tracks       []PlaylistTrack
 	Mode         PlaybackMode
+	Volume       *float64
+	Muted        *bool
 	Reply        chan error
 }

@@ -56,9 +56,11 @@ func (a *MixerAdapter) ArmMixPlan(plan *dj.MixPlan) {
 	a.mixer.ArmMixPlan(plan)
 }
 
-func (a *MixerAdapter) Play()  { a.mixer.Play() }
-func (a *MixerAdapter) Pause() { a.mixer.Pause() }
-func (a *MixerAdapter) Stop()  { a.mixer.Stop() }
+func (a *MixerAdapter) Play()                    { a.mixer.Play() }
+func (a *MixerAdapter) Pause()                   { a.mixer.Pause() }
+func (a *MixerAdapter) Stop()                    { a.mixer.Stop() }
+func (a *MixerAdapter) SetMasterVolume(v float64) { a.mixer.SetMasterVolume(v) }
+func (a *MixerAdapter) SetMuted(m bool)          { a.mixer.SetMuted(m) }
 
 func (a *MixerAdapter) TriggerMixNow() bool { return a.mixer.TriggerMixNow() }
 
@@ -69,14 +71,16 @@ func (a *MixerAdapter) ForceSwapToStandby() (dj.DeckID, string, string, bool) {
 func (a *MixerAdapter) Telemetry() dj.EngineTelemetry {
 	t := a.mixer.Telemetry()
 	return dj.EngineTelemetry{
-		State:       t.State,
-		ActiveDeck:  t.ActiveDeck,
-		Crossfader:  t.Crossfader,
-		MixProgress: t.MixProgress,
-		DeckA:       t.DeckA,
-		DeckB:       t.DeckB,
-		ArmedPlan:   t.ArmedPlan,
-		MasterRMS:   t.MasterRMS,
+		State:        t.State,
+		ActiveDeck:   t.ActiveDeck,
+		Crossfader:   t.Crossfader,
+		MixProgress:  t.MixProgress,
+		DeckA:        t.DeckA,
+		DeckB:        t.DeckB,
+		ArmedPlan:    t.ArmedPlan,
+		MasterRMS:    t.MasterRMS,
+		MasterVolume: t.MasterVolume,
+		Muted:        t.Muted,
 	}
 }
 

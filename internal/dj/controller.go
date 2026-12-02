@@ -39,14 +39,16 @@ type EngineEvent struct {
 
 // EngineTelemetry is the live snapshot pulled from the real-time AudioMixer.
 type EngineTelemetry struct {
-	State       EngineState
-	ActiveDeck  DeckID
-	Crossfader  float64
-	MixProgress float64
-	DeckA       DeckSnapshot
-	DeckB       DeckSnapshot
-	ArmedPlan   *MixPlan
-	MasterRMS   float64
+	State        EngineState
+	ActiveDeck   DeckID
+	Crossfader   float64
+	MixProgress  float64
+	DeckA        DeckSnapshot
+	DeckB        DeckSnapshot
+	ArmedPlan    *MixPlan
+	MasterRMS    float64
+	MasterVolume float64
+	Muted        bool
 }
 
 // MixerEngine decouples DJController from concrete PCM audio mixing internals.
@@ -57,6 +59,8 @@ type MixerEngine interface {
 	Play()
 	Pause()
 	Stop()
+	SetMasterVolume(vol float64)
+	SetMuted(muted bool)
 	TriggerMixNow() bool
 	ForceSwapToStandby() (activeDeck DeckID, finishedID string, incomingID string, ok bool)
 	Telemetry() EngineTelemetry
@@ -251,6 +255,15 @@ func (c *Controller) handleCommand(cmd Command) error {
 		// If no mix is running and standby isn't yet prepared, schedule next using new mode.
 		if c.standbyTrack == nil && c.inflightIdx < 0 && c.activeIdx >= 0 {
 			c.scheduleNextStandby()
+		}
+		return nil
+
+	case CmdSetVolume:
+		if cmd.Volume != nil {
+			c.mixer.SetMasterVolume(*cmd.Volume)
+		}
+		if cmd.Muted != nil {
+			c.mixer.SetMuted(*cmd.Muted)
 		}
 		return nil
 
@@ -474,6 +487,8 @@ func (c *Controller) buildSnapshot() TelemetrySnapshot {
 		CurrentPlan:   mt.ArmedPlan,
 		Queue:         queueCopy,
 		MasterRMS:     mt.MasterRMS,
+		MasterVolume:  mt.MasterVolume,
+		Muted:         mt.Muted,
 		Auth:          authStatus,
 		StatusMessage: c.statusMessage,
 	}

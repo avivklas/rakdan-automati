@@ -137,6 +137,14 @@ func TestServerEndToEndTelemetryAndControls(t *testing.T) {
 		t.Fatalf("POST /api/mode returned %d", modeRes.StatusCode)
 	}
 
+	volRes := post("/api/control/volume", map[string]any{"volume": 0.42, "muted": true})
+	var volBody map[string]any
+	_ = json.NewDecoder(volRes.Body).Decode(&volBody)
+	volRes.Body.Close()
+	if volRes.StatusCode != http.StatusOK || volBody["master_volume"] != 0.42 || volBody["muted"] != true {
+		t.Fatalf("unexpected POST /api/control/volume response: status=%d body=%+v", volRes.StatusCode, volBody)
+	}
+
 	// 6. Verify GET /api/playlists gracefully reports requires_user_auth when unauthenticated
 	plRes, err := http.Get(ts.URL + "/api/playlists")
 	if err != nil {

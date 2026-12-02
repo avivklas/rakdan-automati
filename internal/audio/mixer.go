@@ -114,31 +114,47 @@ type activeTransition struct {
 
 // MixerTelemetry holds a point-in-time snapshot of the real-time audio engine.
 type MixerTelemetry struct {
-	State       dj.EngineState
-	ActiveDeck  dj.DeckID
-	Crossfader  float64
-	MixProgress float64
-	DeckA       dj.DeckSnapshot
-	DeckB       dj.DeckSnapshot
-	ArmedPlan   *dj.MixPlan
-	MasterRMS   float64
+	State        dj.EngineState
+	ActiveDeck   dj.DeckID
+	Crossfader   float64
+	MixProgress  float64
+	DeckA        dj.DeckSnapshot
+	DeckB        dj.DeckSnapshot
+	ArmedPlan    *dj.MixPlan
+	MasterRMS    float64
+	MasterVolume float64
+	Muted        bool
 }
 
 // AudioMixer runs the real-time dual-deck mixing loop, handling sample-accurate
 // cue triggering, downbeat phase alignment, tempo-matching, and EQ bass-swap crossfades.
 type AudioMixer struct {
-	mu          sync.RWMutex
-	sampleRate  int
-	sink        OutputSink
-	events      chan MixerEvent
-	deckA       *deckRuntime
-	deckB       *deckRuntime
-	activeDeck  dj.DeckID
-	paused      bool
-	crossfader  float64 // 0.0 = Deck A, 1.0 = Deck B
-	masterRMS   float64
-	armedPlan   *dj.MixPlan
-	transition  *activeTransition
+	mu                sync.RWMutex
+	sampleRate        int
+	sink              OutputSink
+	events            chan MixerEvent
+	deckA             *deckRuntime
+	deckB             *deckRuntime
+	activeDeck        dj.DeckID
+	paused            bool
+	crossfader        float64 // 0.0 = Deck A, 1.0 = Deck B
+	masterVolume      float64 // 0.0 to 1.0 UI volume
+	muted             bool
+	currentMasterGain float64 // Smoothed linear gain applied per sample
+	masterRMS         float64
+	armedPlan         *dj.MixPlan
+	transition        *activeTransition
+}
+
+func volumeToGain(vol float64, muted bool) float64 {
+	if muted || vol <= 0 {
+		return 0
+	}
+	if vol >= 1 {
+		return 1
+	}
+	// Smooth perceptual audio taper so 50% feels naturally half-loud on speakers.
+	return math.Pow(vol, 1.8)
 }
 
 // NewAudioMixer constructs a dual-deck AudioMixer targeting the provided OutputSink.
@@ -149,15 +165,18 @@ func NewAudioMixer(sampleRate int, sink OutputSink) *AudioMixer {
 	if sink == nil {
 		sink = NewClockedNullSink(sampleRate, DefaultChannels, false)
 	}
+	const defaultMasterVol = 0.85
 	return &AudioMixer{
-		sampleRate: sampleRate,
-		sink:       sink,
-		events:     make(chan MixerEvent, 16),
-		deckA:      newDeckRuntime(dj.DeckA, sampleRate),
-		deckB:      newDeckRuntime(dj.DeckB, sampleRate),
-		activeDeck: dj.DeckA,
-		paused:     true,
-		crossfader: 0.0,
+		sampleRate:        sampleRate,
+		sink:              sink,
+		events:            make(chan MixerEvent, 16),
+		deckA:             newDeckRuntime(dj.DeckA, sampleRate),
+		deckB:             newDeckRuntime(dj.DeckB, sampleRate),
+		activeDeck:        dj.DeckA,
+		paused:            true,
+		crossfader:        0.0,
+		masterVolume:      defaultMasterVol,
+		currentMasterGain: volumeToGain(defaultMasterVol, false),
 	}
 }
 
@@ -256,6 +275,28 @@ func (m *AudioMixer) Stop() {
 	m.deckA.liveRMS = 0
 	m.deckB.liveRMS = 0
 	m.masterRMS = 0
+}
+
+// SetMasterVolume sets the master output volume in [0.0, 1.0] (unmuting if vol > 0).
+func (m *AudioMixer) SetMasterVolume(vol float64) {
+	if vol < 0 {
+		vol = 0
+	} else if vol > 1 {
+		vol = 1
+	}
+	m.mu.Lock()
+	m.masterVolume = math.Round(vol*1000) / 1000
+	if vol > 0 {
+		m.muted = false
+	}
+	m.mu.Unlock()
+}
+
+// SetMuted toggles master output mute without losing the saved volume level.
+func (m *AudioMixer) SetMuted(muted bool) {
+	m.mu.Lock()
+	m.muted = muted
+	m.mu.Unlock()
 }
 
 // TriggerMixNow immediately begins the armed MixPlan (or transitions to the standby deck)
@@ -428,14 +469,16 @@ func (m *AudioMixer) Telemetry() MixerTelemetry {
 	}
 
 	return MixerTelemetry{
-		State:       state,
-		ActiveDeck:  m.activeDeck,
-		Crossfader:  math.Round(m.crossfader*1000) / 1000,
-		MixProgress: math.Round(mixProg*1000) / 1000,
-		DeckA:       m.deckA.snapshot(),
-		DeckB:       m.deckB.snapshot(),
-		ArmedPlan:   planCopy,
-		MasterRMS:   math.Round(m.masterRMS*1000) / 1000,
+		State:        state,
+		ActiveDeck:   m.activeDeck,
+		Crossfader:   math.Round(m.crossfader*1000) / 1000,
+		MixProgress:  math.Round(mixProg*1000) / 1000,
+		DeckA:        m.deckA.snapshot(),
+		DeckB:        m.deckB.snapshot(),
+		ArmedPlan:    planCopy,
+		MasterRMS:    math.Round(m.masterRMS*1000) / 1000,
+		MasterVolume: m.masterVolume,
+		Muted:        m.muted,
 	}
 }
 
@@ -466,9 +509,16 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 		}
 	}
 
+	targetGain := volumeToGain(m.masterVolume, m.muted)
 	var sumSqA, sumSqB, sumSqM float64
 
 	for i := 0; i < frames; i++ {
+		// Smoothly slew master gain per sample (~6ms time constant) to avoid zipper noise or clicks.
+		m.currentMasterGain += (targetGain - m.currentMasterGain) * 0.004
+		if math.Abs(targetGain-m.currentMasterGain) < 1e-5 {
+			m.currentMasterGain = targetGain
+		}
+
 		// Update dynamic tempo-matching and EQ bass-swap gains during active transition.
 		if tr := m.transition; tr != nil {
 			prog := tr.elapsedFrames / tr.totalFrames
@@ -522,9 +572,9 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 			}
 		}
 
-		// Soft-clipping master bus limiter prevents harsh distortion when decks overlap.
-		mixL := float32(math.Tanh(float64(aL + bL)))
-		mixR := float32(math.Tanh(float64(aR + bR)))
+		// Soft-clipping master bus limiter followed by smoothed master volume fader.
+		mixL := float32(math.Tanh(float64(aL+bL)) * m.currentMasterGain)
+		mixR := float32(math.Tanh(float64(aR+bR)) * m.currentMasterGain)
 		out[i*2] = mixL
 		out[i*2+1] = mixR
 		sumSqM += float64(mixL*mixL+mixR*mixR) * 0.5
