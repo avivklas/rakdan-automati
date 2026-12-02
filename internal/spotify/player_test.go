@@ -17,6 +17,8 @@ func TestSpotifyConnectPlayerEndpoints(t *testing.T) {
 		gotTransferBody map[string]any
 		gotNextCalled   bool
 		gotPauseCalled  bool
+		gotQueueURI     string
+		gotQueueDevice  string
 	)
 
 	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,6 +74,11 @@ func TestSpotifyConnectPlayerEndpoints(t *testing.T) {
 
 		case r.Method == http.MethodPost && r.URL.Path == "/me/player/next":
 			gotNextCalled = true
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/me/player/queue":
+			gotQueueURI = r.URL.Query().Get("uri")
+			gotQueueDevice = r.URL.Query().Get("device_id")
 			w.WriteHeader(http.StatusNoContent)
 
 		case r.Method == http.MethodPut && r.URL.Path == "/me/player/volume":
@@ -133,6 +140,9 @@ func TestSpotifyConnectPlayerEndpoints(t *testing.T) {
 	}
 	if err := mgr.NextTrack(ctx, "dev-pi"); err != nil || !gotNextCalled {
 		t.Errorf("NextTrack failed: called=%v err=%v", gotNextCalled, err)
+	}
+	if err := mgr.AddToQueue(ctx, "dev-pi", "spotify:track:next99"); err != nil || gotQueueURI != "spotify:track:next99" || gotQueueDevice != "dev-pi" {
+		t.Errorf("AddToQueue failed: uri=%q device=%q err=%v", gotQueueURI, gotQueueDevice, err)
 	}
 	if err := mgr.TransferPlayback(ctx, "dev-pi", true); err != nil || gotTransferBody["play"] != true {
 		t.Errorf("TransferPlayback failed: body=%+v err=%v", gotTransferBody, err)

@@ -269,3 +269,106 @@ func TestSystemVolumeEndpoint(t *testing.T) {
 		t.Fatalf("unexpected POST /api/system/volume: %+v", got2)
 	}
 }
+
+type fastTestAnalyzer struct{}
+
+func (fastTestAnalyzer) Enqueue(track dj.PlaylistTrack, resultCh chan dj.AnalyzedTrack) {
+	go func() {
+		buf := &audio.Buffer{
+			SampleRate: audio.DefaultSampleRate,
+			Channels:   audio.DefaultChannels,
+			Samples:    make([]float32, audio.DefaultSampleRate*audio.DefaultChannels*60),
+		}
+		resultCh <- dj.AnalyzedTrack{
+			TrackID: track.ID,
+			Meta: dj.TrackMetadata{
+				ID:            track.ID,
+				URI:           track.URI,
+				Title:         track.Title,
+				Artist:        track.Artist,
+				Duration:      60 * time.Second,
+				BPM:           126.0,
+				Key:           "8A",
+				OptimalCueIn:  4 * time.Second,
+				OptimalCueOut: 52 * time.Second,
+				Analyzed:      true,
+			},
+			PCM: buf,
+		}
+	}()
+}
+
+func TestServerQueueNextChangesNonPlayingDeck(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sink := audio.NewClockedNullSink(audio.DefaultSampleRate, audio.DefaultChannels, false)
+	mixer := audio.NewAudioMixer(audio.DefaultSampleRate, sink)
+	sp := spotifyclient.NewManager("")
+	ctrl := dj.NewController(audio.NewMixerAdapter(ctx, mixer), fastTestAnalyzer{}, sp)
+	go mixer.Run(ctx)
+	go ctrl.Run(ctx)
+
+	srv := New(ctrl, sp, audio.NewMonitorHub())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	post := func(path string, payload any) *http.Response {
+		b, _ := json.Marshal(payload)
+		r, err := http.Post(ts.URL+path, "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		return r
+	}
+
+	res := post("/api/playlist/load", map[string]string{"uri": "demo:party", "mode": "sequential"})
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/playlist/load returned %d", res.StatusCode)
+	}
+
+	waitFor := func(cond func(dj.TelemetrySnapshot) bool) dj.TelemetrySnapshot {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := ctrl.Snapshot()
+			if cond(snap) {
+				return snap
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for snapshot condition; last=%+v", ctrl.Snapshot())
+		return dj.TelemetrySnapshot{}
+	}
+
+	initial := waitFor(func(s dj.TelemetrySnapshot) bool {
+		return s.State == dj.StatePlaying && s.DeckA.Track != nil && s.DeckB.Track != nil && s.CurrentPlan != nil
+	})
+	origDeckAID := initial.DeckA.Track.ID
+	wantNextID := initial.Queue[3].ID
+
+	// Clicking the currently playing track returns 409 Conflict.
+	badRes := post("/api/playlist/queue-next", map[string]int{"index": 0})
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when queueing active deck track, got %d", badRes.StatusCode)
+	}
+
+	// Clicking track index 3 changes Deck B (standby) while Deck A keeps playing uninterrupted.
+	qRes := post("/api/playlist/queue-next", map[string]int{"index": 3})
+	qRes.Body.Close()
+	if qRes.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/playlist/queue-next returned %d", qRes.StatusCode)
+	}
+
+	updated := waitFor(func(s dj.TelemetrySnapshot) bool {
+		return s.DeckB.Track != nil && s.DeckB.Track.ID == wantNextID && !s.DeckB.Analyzing &&
+			s.CurrentPlan != nil && s.CurrentPlan.IncomingTrackID == wantNextID
+	})
+	if updated.DeckA.Track == nil || updated.DeckA.Track.ID != origDeckAID || !updated.DeckA.Playing {
+		t.Fatalf("expected Deck A to keep playing %s, got %+v", origDeckAID, updated.DeckA)
+	}
+	if updated.DeckB.Playing {
+		t.Fatalf("expected Deck B to remain cued (not playing), got playing=true")
+	}
+}

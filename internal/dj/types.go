@@ -232,6 +232,7 @@ const (
 	CmdStop         CommandType = "stop"
 	CmdSelectDevice CommandType = "select_device"
 	CmdPlayTrack    CommandType = "play_track"
+	CmdQueueNext    CommandType = "queue_next"
 )
 
 // Command is sent over the command channel to mutate DJController state safely.

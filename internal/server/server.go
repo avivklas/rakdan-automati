@@ -88,6 +88,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/playlists", s.handleListPlaylists)
 	s.mux.HandleFunc("/api/playlist/load", s.handleLoadPlaylist)
 	s.mux.HandleFunc("/api/playlist/play-track", s.handlePlayTrack)
+	s.mux.HandleFunc("/api/playlist/queue-next", s.handleQueueNext)
 	s.mux.HandleFunc("/api/mode", s.handleSetMode)
 
 	// Immediate DJ transport controls & Raspberry Pi system hardware volume.
@@ -354,6 +355,26 @@ func (s *Server) handlePlayTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.controller.SendCommand(r.Context(), dj.Command{
 		Type:       dj.CmdPlayTrack,
+		TrackIndex: req.Index,
+	}); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "index": req.Index})
+}
+
+func (s *Server) handleQueueNext(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req playTrackRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if err := s.controller.SendCommand(r.Context(), dj.Command{
+		Type:       dj.CmdQueueNext,
 		TrackIndex: req.Index,
 	}); err != nil {
 		writeError(w, http.StatusConflict, err.Error())

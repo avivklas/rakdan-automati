@@ -93,6 +93,7 @@ type SpotifyPlayer interface {
 	PausePlayback(ctx context.Context, deviceID string) error
 	ResumePlayback(ctx context.Context, deviceID string) error
 	NextTrack(ctx context.Context, deviceID string) error
+	AddToQueue(ctx context.Context, deviceID string, trackURI string) error
 	SetVolume(ctx context.Context, deviceID string, volumePercent int) error
 	SetShuffle(ctx context.Context, deviceID string, shuffle bool) error
 	TransferPlayback(ctx context.Context, deviceID string, play bool) error
@@ -107,6 +108,11 @@ type preparedTrack struct {
 type spotifyPollResult struct {
 	state *SpotifyPlaybackState
 	err   error
+}
+
+type spotifyQueueResult struct {
+	uri string
+	err error
 }
 
 // Controller is the central DJController goroutine owning the state machine, active playlist,
@@ -125,6 +131,7 @@ type Controller struct {
 	cmdCh          chan Command
 	analysisDoneCh chan AnalyzedTrack
 	spPollCh       chan spotifyPollResult
+	spQueueResCh   chan spotifyQueueResult
 	rng            *rand.Rand
 
 	// State owned exclusively by Run() goroutine.
@@ -138,6 +145,7 @@ type Controller struct {
 	activeMeta     *TrackMetadata
 	standbyIdx     int
 	standbyTrack   *preparedTrack
+	pendingNextIdx int // User-requested next track waiting to be loaded onto standby (-1 if none)
 	inflightIdx    int
 	inflightTarget DeckID
 	statusMessage  string
@@ -157,6 +165,8 @@ type Controller struct {
 	spVolume           float64
 	spMuted            bool
 	spPollInflight     bool
+	spQueuedURI        string // Track URI confirmed added to Spotify's native queue for the current track
+	spQueueAttemptURI  string // Track URI for which AddToQueue was already dispatched for the current track
 
 	// Thread-safe snapshot & telemetry subscribers.
 	subMu        sync.RWMutex
@@ -173,12 +183,14 @@ func NewController(mixer MixerEngine, analyzer AnalysisScheduler, auth AuthStatu
 		cmdCh:          make(chan Command, 32),
 		analysisDoneCh: make(chan AnalyzedTrack, 8),
 		spPollCh:       make(chan spotifyPollResult, 4),
+		spQueueResCh:   make(chan spotifyQueueResult, 4),
 		rng:            rand.New(rand.NewSource(time.Now().UnixNano())),
 		backend:        BackendLocalMixer,
 		mode:           ModeSequential,
 		activeDeck:     DeckA,
 		activeIdx:      -1,
 		standbyIdx:     -1,
+		pendingNextIdx: -1,
 		inflightIdx:    -1,
 		spVolume:       0.85,
 		statusMessage:  "Ready — load a Spotify playlist or Demo Party Set",
@@ -279,8 +291,13 @@ func (c *Controller) Run(ctx context.Context) {
 
 		case poll := <-c.spPollCh:
 			c.spPollInflight = false
-			c.handleSpotifyPoll(poll)
+			c.handleSpotifyPoll(ctx, poll)
 			c.broadcastTelemetry()
+
+		case qres := <-c.spQueueResCh:
+			if qres.err == nil && c.spQueueAttemptURI == qres.uri {
+				c.spQueuedURI = qres.uri
+			}
 
 		case <-spotifyPollTicker.C:
 			if c.backend == BackendSpotifyConnect && c.spPlayer != nil && !c.spPollInflight {
@@ -331,7 +348,67 @@ func (c *Controller) triggerSpotifyPollDelayed(ctx context.Context, delay time.D
 	}()
 }
 
-func (c *Controller) handleSpotifyPoll(res spotifyPollResult) {
+func (c *Controller) spotifyPlayArgs(trackIdx int) (deviceID, contextURI string, uris []string, offsetURI string) {
+	tr := c.queue[trackIdx]
+	deviceID = c.selectedDeviceID
+	contextURI = normalizeSpotifyContextURI(c.playlistURI)
+	if contextURI == "" {
+		contextURI = tr.AlbumURI
+	}
+	if contextURI != "" && tr.URI != "" {
+		offsetURI = tr.URI
+		return deviceID, contextURI, nil, offsetURI
+	}
+	for i := trackIdx; i < len(c.queue); i++ {
+		if c.queue[i].URI != "" {
+			uris = append(uris, c.queue[i].URI)
+		}
+	}
+	return deviceID, "", uris, ""
+}
+
+func (c *Controller) startSpotifyTrack(ctx context.Context, trackIdx int) error {
+	deviceID, contextURI, uris, offsetURI := c.spotifyPlayArgs(trackIdx)
+	return c.spPlayer.StartPlayback(ctx, deviceID, contextURI, uris, offsetURI, 0)
+}
+
+func (c *Controller) maybeQueueSpotifyStandby(ctx context.Context) {
+	if c.backend != BackendSpotifyConnect || c.spPlayer == nil || !c.spPlaying {
+		return
+	}
+	if c.standbyIdx < 0 || c.standbyIdx >= len(c.queue) || c.standbyIdx == c.activeIdx {
+		return
+	}
+	if c.spQueuedURI != "" || c.spQueueAttemptURI != "" || c.spDuration <= 0 {
+		return
+	}
+	pos := c.spPosition
+	if !c.spLastPollAt.IsZero() {
+		pos += time.Since(c.spLastPollAt)
+	}
+	remaining := c.spDuration - pos
+	if remaining <= 0 || remaining > 6*time.Second {
+		return
+	}
+	uri := strings.TrimSpace(c.queue[c.standbyIdx].URI)
+	if uri == "" {
+		return
+	}
+	c.spQueueAttemptURI = uri
+	player := c.spPlayer
+	devID := c.selectedDeviceID
+	go func() {
+		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		err := player.AddToQueue(qctx, devID, uri)
+		select {
+		case c.spQueueResCh <- spotifyQueueResult{uri: uri, err: err}:
+		default:
+		}
+	}()
+}
+
+func (c *Controller) handleSpotifyPoll(ctx context.Context, res spotifyPollResult) {
 	if c.backend != BackendSpotifyConnect {
 		return
 	}
@@ -339,6 +416,9 @@ func (c *Controller) handleSpotifyPoll(res spotifyPollResult) {
 		return
 	}
 	st := res.state
+	prevTrackID := c.spTrackID
+	prevTrackURI := c.spTrackURI
+
 	c.spPlaying = st.IsPlaying
 	c.spPosition = time.Duration(st.ProgressMS) * time.Millisecond
 	if st.DurationMS > 0 {
@@ -364,6 +444,54 @@ func (c *Controller) handleSpotifyPoll(res spotifyPollResult) {
 	}
 
 	if st.TrackTitle != "" {
+		trackChanged := (st.TrackID != "" && prevTrackID != "" && st.TrackID != prevTrackID) ||
+			(st.TrackURI != "" && prevTrackURI != "" && st.TrackURI != prevTrackURI)
+
+		// If the user explicitly queued a track on Deck B, verify or enforce it on natural track change.
+		if c.standbyIdx >= 0 && c.standbyIdx < len(c.queue) {
+			wanted := c.queue[c.standbyIdx]
+			matchesWanted := (st.TrackID != "" && wanted.ID != "" && st.TrackID == wanted.ID) ||
+				(st.TrackURI != "" && wanted.URI != "" && st.TrackURI == wanted.URI)
+			if matchesWanted {
+				c.standbyIdx = -1
+				c.spQueuedURI = ""
+				c.spQueueAttemptURI = ""
+			} else if trackChanged && c.spPlayer != nil {
+				// Spotify moved to a different track than the user's Deck B choice (e.g. changed mind
+				// right before track end or AddToQueue hadn't run). Switch immediately to the chosen track.
+				if c.activeIdx >= 0 && c.activeIdx < len(c.queue) {
+					c.queue[c.activeIdx].Played = true
+				}
+				targetIdx := c.standbyIdx
+				c.activeIdx = targetIdx
+				c.standbyIdx = -1
+				c.spQueuedURI = ""
+				c.spQueueAttemptURI = ""
+				c.spTrackID = wanted.ID
+				c.spTrackURI = wanted.URI
+				c.spTrackTitle = wanted.Title
+				c.spTrackArtist = wanted.Artist
+				c.spDuration = wanted.Duration
+				c.spPosition = 0
+				c.spPlaying = true
+				c.spLastPollAt = time.Now()
+				c.statusMessage = fmt.Sprintf("Playing queued track on %s: %s — %s", c.selectedDeviceName, wanted.Title, wanted.Artist)
+
+				devID, contextURI, uris, offsetURI := c.spotifyPlayArgs(targetIdx)
+				player := c.spPlayer
+				go func() {
+					pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+					defer cancel()
+					_ = player.StartPlayback(pctx, devID, contextURI, uris, offsetURI, 0)
+					c.triggerSpotifyPollDelayed(ctx, 600*time.Millisecond)
+				}()
+				return
+			}
+		} else if trackChanged {
+			c.spQueuedURI = ""
+			c.spQueueAttemptURI = ""
+		}
+
 		c.spTrackID = st.TrackID
 		c.spTrackURI = st.TrackURI
 		c.spTrackTitle = st.TrackTitle
@@ -384,14 +512,20 @@ func (c *Controller) handleSpotifyPoll(res spotifyPollResult) {
 			}
 		}
 
+		c.maybeQueueSpotifyStandby(ctx)
+
+		upNextSuffix := ""
+		if c.standbyIdx >= 0 && c.standbyIdx < len(c.queue) && c.standbyIdx != c.activeIdx {
+			upNextSuffix = fmt.Sprintf(" · Up Next: %s", c.queue[c.standbyIdx].Title)
+		}
 		if c.spPlaying {
 			devLabel := c.selectedDeviceName
 			if devLabel == "" {
 				devLabel = "Spotify Connect"
 			}
-			c.statusMessage = fmt.Sprintf("Playing full song on %s: %s — %s", devLabel, st.TrackTitle, st.TrackArtist)
+			c.statusMessage = fmt.Sprintf("Playing full song on %s: %s — %s%s", devLabel, st.TrackTitle, st.TrackArtist, upNextSuffix)
 		} else {
-			c.statusMessage = fmt.Sprintf("Paused on %s: %s", c.selectedDeviceName, st.TrackTitle)
+			c.statusMessage = fmt.Sprintf("Paused on %s: %s%s", c.selectedDeviceName, st.TrackTitle, upNextSuffix)
 		}
 	}
 }
@@ -532,8 +666,11 @@ func (c *Controller) startSpotifyPlaylist(ctx context.Context, cmd Command) erro
 	c.activeMeta = nil
 	c.standbyIdx = -1
 	c.standbyTrack = nil
+	c.pendingNextIdx = -1
 	c.inflightIdx = -1
 	c.pendingAuto = false
+	c.spQueuedURI = ""
+	c.spQueueAttemptURI = ""
 
 	c.selectedDeviceID = dev.ID
 	c.selectedDeviceName = dev.Name
@@ -594,8 +731,11 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 		c.activeMeta = nil
 		c.standbyIdx = -1
 		c.standbyTrack = nil
+		c.pendingNextIdx = -1
 		c.inflightIdx = -1
 		c.pendingAuto = true
+		c.spQueuedURI = ""
+		c.spQueueAttemptURI = ""
 
 		firstIdx := SelectNextTrackIndex(c.queue, -1, c.mode, nil, c.rng)
 		if firstIdx < 0 {
@@ -629,26 +769,13 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 		if c.backend == BackendSpotifyConnect && c.spPlayer != nil {
 			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
-			var uris []string
-			for i := cmd.TrackIndex; i < len(c.queue); i++ {
-				if c.queue[i].URI != "" {
-					uris = append(uris, c.queue[i].URI)
-				}
-			}
-			contextURI := normalizeSpotifyContextURI(c.playlistURI)
-			if contextURI == "" {
-				contextURI = tr.AlbumURI
-			}
-			var err error
-			if contextURI != "" && tr.URI != "" {
-				err = c.spPlayer.StartPlayback(pctx, c.selectedDeviceID, contextURI, nil, tr.URI, 0)
-			} else {
-				err = c.spPlayer.StartPlayback(pctx, c.selectedDeviceID, "", uris, "", 0)
-			}
-			if err != nil {
+			if err := c.startSpotifyTrack(pctx, cmd.TrackIndex); err != nil {
 				return err
 			}
 			c.activeIdx = cmd.TrackIndex
+			c.standbyIdx = -1
+			c.spQueuedURI = ""
+			c.spQueueAttemptURI = ""
 			c.spPlaying = true
 			c.spPosition = 0
 			c.spDuration = tr.Duration
@@ -662,8 +789,129 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 			return nil
 		}
 		c.pendingAuto = true
+		c.pendingNextIdx = -1
 		c.statusMessage = fmt.Sprintf("Loading %s — %s", tr.Title, tr.Artist)
 		c.dispatchAnalysis(cmd.TrackIndex, c.activeDeck)
+		return nil
+
+	case CmdQueueNext:
+		if cmd.TrackIndex < 0 || cmd.TrackIndex >= len(c.queue) {
+			return errors.New("track index out of range")
+		}
+		tr := c.queue[cmd.TrackIndex]
+		if c.backend == BackendSpotifyConnect && c.spPlayer != nil {
+			if c.spTrackTitle == "" {
+				// Nothing playing on Deck A yet — start playing directly.
+				pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				if err := c.startSpotifyTrack(pctx, cmd.TrackIndex); err != nil {
+					return err
+				}
+				c.activeIdx = cmd.TrackIndex
+				c.standbyIdx = -1
+				c.spQueuedURI = ""
+				c.spQueueAttemptURI = ""
+				c.spPlaying = true
+				c.spPosition = 0
+				c.spDuration = tr.Duration
+				c.spTrackID = tr.ID
+				c.spTrackURI = tr.URI
+				c.spTrackTitle = tr.Title
+				c.spTrackArtist = tr.Artist
+				c.spLastPollAt = time.Now()
+				c.statusMessage = fmt.Sprintf("Playing on %s: %s — %s", c.selectedDeviceName, tr.Title, tr.Artist)
+				c.triggerSpotifyPollDelayed(ctx, 600*time.Millisecond)
+				return nil
+			}
+			if cmd.TrackIndex == c.activeIdx {
+				return errors.New("track is already playing on Deck A")
+			}
+			c.standbyIdx = cmd.TrackIndex
+			c.queue[cmd.TrackIndex].Played = false
+			c.statusMessage = fmt.Sprintf("Queued next on Deck B: %s — %s", tr.Title, tr.Artist)
+			c.maybeQueueSpotifyStandby(ctx)
+			return nil
+		}
+
+		// Local dual-deck DSP mixer: load the chosen song onto the non-playing (standby) deck
+		// without interrupting the active deck.
+		if c.activeMeta == nil {
+			if c.inflightIdx < 0 {
+				// Nothing playing or loading yet — start it on the active deck.
+				c.pendingAuto = true
+				c.pendingNextIdx = -1
+				c.statusMessage = fmt.Sprintf("Loading %s — %s", tr.Title, tr.Artist)
+				c.dispatchAnalysis(cmd.TrackIndex, c.activeDeck)
+				return nil
+			}
+			if cmd.TrackIndex == c.inflightIdx {
+				return fmt.Errorf("track is already loading on Deck %s", c.activeDeck)
+			}
+			// Opener is still being analyzed on activeDeck; queue this track for standby next.
+			c.pendingNextIdx = cmd.TrackIndex
+			c.queue[cmd.TrackIndex].Played = false
+			c.statusMessage = fmt.Sprintf("Queued next on Deck %s: %s — %s", c.activeDeck.Other(), tr.Title, tr.Artist)
+			return nil
+		}
+
+		mt := c.mixer.Telemetry()
+		if mt.State == StateMixing {
+			// Both decks are actively mixing; defer until the mix completes and frees a deck.
+			if cmd.TrackIndex == c.standbyIdx {
+				return errors.New("track is already mixing in")
+			}
+			c.pendingNextIdx = cmd.TrackIndex
+			c.queue[cmd.TrackIndex].Played = false
+			c.statusMessage = fmt.Sprintf("Queued after current mix: %s — %s", tr.Title, tr.Artist)
+			return nil
+		}
+
+		if cmd.TrackIndex == c.activeIdx {
+			return fmt.Errorf("track is already on Deck %s", c.activeDeck)
+		}
+
+		standbyDeck := c.activeDeck.Other()
+		if cmd.TrackIndex == c.standbyIdx && c.standbyTrack != nil && c.inflightIdx < 0 {
+			c.pendingNextIdx = -1
+			c.statusMessage = fmt.Sprintf("Already queued on Deck %s: %s — %s", standbyDeck, tr.Title, tr.Artist)
+			return nil
+		}
+
+		// Disarm any armed MixPlan for the old standby track so a transition cannot trigger
+		// into it while the newly selected track is being fetched and analyzed.
+		c.mixer.ArmMixPlan(nil)
+		c.standbyIdx = -1
+		c.standbyTrack = nil
+		c.queue[cmd.TrackIndex].Played = false
+
+		// Immediately show the clicked track on the non-playing deck while it analyzes,
+		// and clear the old standby buffer so Skip cannot swap to the replaced song.
+		placeholder := TrackMetadata{
+			ID:       tr.ID,
+			URI:      tr.URI,
+			Title:    tr.Title,
+			Artist:   tr.Artist,
+			Duration: tr.Duration,
+			BPM:      tr.BPM,
+			Key:      tr.Key,
+			Analyzed: false,
+		}
+		c.mixer.LoadDeck(standbyDeck, placeholder, nil, 0, false)
+		c.mixer.SetDeckAnalyzing(standbyDeck, true)
+		c.statusMessage = fmt.Sprintf("Queuing next on Deck %s: %s — %s", standbyDeck, tr.Title, tr.Artist)
+
+		if c.inflightIdx >= 0 {
+			if cmd.TrackIndex == c.inflightIdx && c.inflightTarget == standbyDeck {
+				c.pendingNextIdx = -1
+				return nil
+			}
+			// Wait for the current in-flight analysis to finish, then immediately analyze this track.
+			c.pendingNextIdx = cmd.TrackIndex
+			return nil
+		}
+
+		c.pendingNextIdx = -1
+		c.dispatchAnalysis(cmd.TrackIndex, standbyDeck)
 		return nil
 
 	case CmdSetMode:
@@ -772,16 +1020,7 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 
 	case CmdMixNow:
 		if c.backend == BackendSpotifyConnect && c.spPlayer != nil {
-			pctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			err := c.spPlayer.NextTrack(pctx, c.selectedDeviceID)
-			cancel()
-			if err != nil {
-				return err
-			}
-			c.advanceSpotifyOptimistically()
-			c.statusMessage = fmt.Sprintf("Transitioning to next full song on %s", c.selectedDeviceName)
-			c.triggerSpotifyPollDelayed(ctx, 700*time.Millisecond)
-			return nil
+			return c.advanceSpotifyToStandbyOrNext(ctx, "Transitioning to")
 		}
 		if c.mixer.TriggerMixNow() {
 			c.statusMessage = "Manual Mix Now triggered — beatmatched EQ crossfade active"
@@ -797,19 +1036,9 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 			return errors.New("no playlist loaded")
 		}
 		if c.backend == BackendSpotifyConnect && c.spPlayer != nil {
-			pctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			err := c.spPlayer.NextTrack(pctx, c.selectedDeviceID)
-			cancel()
-			if err != nil {
-				return err
-			}
-			c.advanceSpotifyOptimistically()
-			c.statusMessage = fmt.Sprintf("Skipped to next song on %s", c.selectedDeviceName)
-			c.triggerSpotifyPollDelayed(ctx, 700*time.Millisecond)
-			return nil
+			return c.advanceSpotifyToStandbyOrNext(ctx, "Skipped to")
 		}
-		newDeck, _, incomingID, ok := c.mixer.ForceSwapToStandby()
-		if !ok {
+		if c.standbyTrack == nil {
 			if c.inflightIdx >= 0 {
 				return errors.New("next track is still being analyzed")
 			}
@@ -826,6 +1055,13 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 			c.statusMessage = "Looping playlist — analyzing next track"
 			return nil
 		}
+		newDeck, _, incomingID, ok := c.mixer.ForceSwapToStandby()
+		if !ok {
+			if c.inflightIdx >= 0 {
+				return errors.New("next track is still being analyzed")
+			}
+			return errors.New("no standby track ready to skip to")
+		}
 		c.promoteStandby(newDeck, incomingID)
 		c.statusMessage = "Skipped to next track at OptimalCueIn"
 		return nil
@@ -833,6 +1069,53 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 	default:
 		return fmt.Errorf("unknown command: %s", cmd.Type)
 	}
+}
+
+func (c *Controller) advanceSpotifyToStandbyOrNext(ctx context.Context, statusPrefix string) error {
+	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	if c.standbyIdx >= 0 && c.standbyIdx < len(c.queue) {
+		nextIdx := c.standbyIdx
+		tr := c.queue[nextIdx]
+		var err error
+		if c.spQueuedURI != "" && c.spQueuedURI == tr.URI {
+			err = c.spPlayer.NextTrack(pctx, c.selectedDeviceID)
+		} else {
+			err = c.startSpotifyTrack(pctx, nextIdx)
+		}
+		if err != nil {
+			return err
+		}
+		if c.activeIdx >= 0 && c.activeIdx < len(c.queue) {
+			c.queue[c.activeIdx].Played = true
+		}
+		c.activeIdx = nextIdx
+		c.standbyIdx = -1
+		c.spQueuedURI = ""
+		c.spQueueAttemptURI = ""
+		c.spTrackID = tr.ID
+		c.spTrackURI = tr.URI
+		c.spTrackTitle = tr.Title
+		c.spTrackArtist = tr.Artist
+		c.spDuration = tr.Duration
+		c.spPosition = 0
+		c.spPlaying = true
+		c.spLastPollAt = time.Now()
+		c.statusMessage = fmt.Sprintf("%s %s — %s on %s", statusPrefix, tr.Title, tr.Artist, c.selectedDeviceName)
+		c.triggerSpotifyPollDelayed(ctx, 700*time.Millisecond)
+		return nil
+	}
+
+	if err := c.spPlayer.NextTrack(pctx, c.selectedDeviceID); err != nil {
+		return err
+	}
+	c.spQueuedURI = ""
+	c.spQueueAttemptURI = ""
+	c.advanceSpotifyOptimistically()
+	c.statusMessage = fmt.Sprintf("%s next song on %s", statusPrefix, c.selectedDeviceName)
+	c.triggerSpotifyPollDelayed(ctx, 700*time.Millisecond)
+	return nil
 }
 
 func (c *Controller) advanceSpotifyOptimistically() {
@@ -881,6 +1164,20 @@ func (c *Controller) handleAnalysisResult(res AnalyzedTrack) {
 	}
 	c.inflightIdx = -1
 	c.mixer.SetDeckAnalyzing(targetDeck, false)
+
+	// If the user superseded this in-flight standby analysis with a different song,
+	// cache any discovered metadata and immediately analyze the user's chosen track instead.
+	if c.activeMeta != nil && !c.pendingAuto && targetDeck != c.activeDeck && c.pendingNextIdx >= 0 && c.pendingNextIdx != idx {
+		if res.Err == nil {
+			c.queue[idx].BPM = res.Meta.BPM
+			c.queue[idx].Key = res.Meta.Key
+			c.queue[idx].Energy = res.Meta.AvgEnergy
+			c.queue[idx].Duration = res.Meta.Duration
+			c.queue[idx].Analyzed = true
+		}
+		c.scheduleNextStandby()
+		return
+	}
 
 	if res.Err != nil {
 		c.statusMessage = fmt.Sprintf("Audio fetch failed for %s: %v", c.queue[idx].Title, res.Err)
@@ -944,6 +1241,13 @@ func (c *Controller) scheduleNextStandby() {
 	if len(c.queue) <= 1 {
 		return
 	}
+	if c.pendingNextIdx >= 0 && c.pendingNextIdx < len(c.queue) && c.pendingNextIdx != c.activeIdx {
+		nextIdx := c.pendingNextIdx
+		c.pendingNextIdx = -1
+		c.dispatchAnalysis(nextIdx, c.activeDeck.Other())
+		return
+	}
+	c.pendingNextIdx = -1
 	nextIdx := SelectNextTrackIndex(c.queue, c.activeIdx, c.mode, c.activeMeta, c.rng)
 	if nextIdx < 0 {
 		// Continuous party mode: reset played flags (except currently active track) so the music never stops!
@@ -978,7 +1282,12 @@ func (c *Controller) handleEngineEvent(ev EngineEvent) {
 				return
 			}
 		}
-		if c.inflightIdx < 0 && len(c.queue) > 0 {
+		if c.inflightIdx >= 0 {
+			// A standby track is already analyzing; auto-start it as soon as analysis completes.
+			c.pendingAuto = true
+			return
+		}
+		if len(c.queue) > 0 {
 			c.pendingAuto = true
 			c.scheduleNextStandby()
 		}
@@ -1083,6 +1392,9 @@ func (c *Controller) buildSnapshot() TelemetrySnapshot {
 		var deckBDur time.Duration
 		if len(c.queue) > 1 && c.activeIdx >= 0 {
 			nextIdx := (c.activeIdx + 1) % len(c.queue)
+			if c.standbyIdx >= 0 && c.standbyIdx < len(c.queue) && c.standbyIdx != c.activeIdx {
+				nextIdx = c.standbyIdx
+			}
 			nextTr := c.queue[nextIdx]
 			metaB := TrackMetadata{
 				ID:            nextTr.ID,

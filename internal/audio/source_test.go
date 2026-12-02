@@ -71,6 +71,9 @@ func (m *mockPipeSpotifyPlayer) PausePlayback(ctx context.Context, deviceID stri
 }
 func (m *mockPipeSpotifyPlayer) ResumePlayback(ctx context.Context, deviceID string) error { return nil }
 func (m *mockPipeSpotifyPlayer) NextTrack(ctx context.Context, deviceID string) error      { return nil }
+func (m *mockPipeSpotifyPlayer) AddToQueue(ctx context.Context, deviceID string, trackURI string) error {
+	return nil
+}
 func (m *mockPipeSpotifyPlayer) SetVolume(ctx context.Context, deviceID string, volumePercent int) error {
 	m.mu.Lock()
 	m.volSet = volumePercent

@@ -64,11 +64,15 @@ func (a stubAuth) Status() AuthStatus {
 type fakeSpotifyPlayer struct {
 	mu          sync.Mutex
 	devices     []SpotifyDevice
+	pollState   *SpotifyPlaybackState
 	lastDevID   string
 	lastContext string
+	lastOffset  string
 	lastVol     int
 	paused      bool
+	startCalls  int
 	nextCalls   int
+	queuedURIs  []string
 }
 
 func (f *fakeSpotifyPlayer) ListDevices(ctx context.Context) ([]SpotifyDevice, error) {
@@ -79,12 +83,20 @@ func (f *fakeSpotifyPlayer) ListDevices(ctx context.Context) ([]SpotifyDevice, e
 	return out, nil
 }
 func (f *fakeSpotifyPlayer) PlaybackState(ctx context.Context) (*SpotifyPlaybackState, error) {
-	return nil, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pollState == nil {
+		return nil, nil
+	}
+	cp := *f.pollState
+	return &cp, nil
 }
 func (f *fakeSpotifyPlayer) StartPlayback(ctx context.Context, deviceID, contextURI string, trackURIs []string, offsetURI string, positionMS int) error {
 	f.mu.Lock()
+	f.startCalls++
 	f.lastDevID = deviceID
 	f.lastContext = contextURI
+	f.lastOffset = offsetURI
 	f.paused = false
 	f.mu.Unlock()
 	return nil
@@ -104,6 +116,12 @@ func (f *fakeSpotifyPlayer) ResumePlayback(ctx context.Context, deviceID string)
 func (f *fakeSpotifyPlayer) NextTrack(ctx context.Context, deviceID string) error {
 	f.mu.Lock()
 	f.nextCalls++
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeSpotifyPlayer) AddToQueue(ctx context.Context, deviceID string, trackURI string) error {
+	f.mu.Lock()
+	f.queuedURIs = append(f.queuedURIs, trackURI)
 	f.mu.Unlock()
 	return nil
 }

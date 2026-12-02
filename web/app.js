@@ -287,23 +287,28 @@
     const deckAID = snap.deck_a && snap.deck_a.track ? snap.deck_a.track.id : "";
     const deckBID = snap.deck_b && snap.deck_b.track ? snap.deck_b.track.id : "";
     const isSpotify = snap.playback_backend === "spotify_connect";
-    const key = `${snap.playlist_uri || ""}|${queue.length}|${deckAID}:${Boolean(snap.deck_a && snap.deck_a.playing)}|${deckBID}:${Boolean(snap.deck_b && snap.deck_b.playing)}|${isSpotify}|${queue.map((t) => (t.played ? "1" : "0") + (t.bpm || 0)).join(",")}`;
+    const activeDeck = snap.active_deck === "B" ? "B" : "A";
+    const standbyDeck = activeDeck === "A" ? "B" : "A";
+    const key = `${snap.playlist_uri || ""}|${activeDeck}|${queue.length}|${deckAID}:${Boolean(snap.deck_a && snap.deck_a.playing)}:${Boolean(snap.deck_a && snap.deck_a.analyzing)}|${deckBID}:${Boolean(snap.deck_b && snap.deck_b.playing)}:${Boolean(snap.deck_b && snap.deck_b.analyzing)}|${isSpotify}|${queue.map((t) => (t.played ? "1" : "0") + (t.bpm || 0)).join(",")}`;
     if (key === lastQueueRenderKey) return;
     lastQueueRenderKey = key;
 
     list.innerHTML = queue.map((t, idx) => {
       let cls = "queue-item";
       let badge = t.played ? "PLAYED" : "QUEUED";
+      let isActiveTrack = false;
       if (t.id === deckAID) {
         cls += " is-deck-a";
+        isActiveTrack = activeDeck === "A";
         badge = isSpotify
           ? (snap.deck_a.playing ? "PLAYING" : "PAUSED")
-          : (snap.deck_a.playing ? "LIVE · A" : "CUED · A");
+          : (snap.deck_a.playing ? "LIVE · A" : (snap.deck_a.analyzing ? "LOADING · A" : "CUED · A"));
       } else if (t.id === deckBID) {
         cls += " is-deck-b";
+        isActiveTrack = activeDeck === "B";
         badge = isSpotify
           ? "UP NEXT"
-          : (snap.deck_b.playing ? "LIVE · B" : "CUED · B");
+          : (snap.deck_b.playing ? "LIVE · B" : (snap.deck_b.analyzing ? "LOADING · B" : "CUED · B"));
       } else if (t.played) {
         cls += " is-played";
       }
@@ -311,9 +316,12 @@
       const bpmText = t.bpm > 0 ? `${t.bpm.toFixed(1)} BPM` : (isSpotify ? "FULL" : "-- BPM");
       const keyText = t.key || (isSpotify ? "SPOTIFY" : "--");
       const durText = formatTime(t.duration);
+      const rowTitle = isActiveTrack
+        ? `${escapeHTML(t.title)} is currently on Deck ${activeDeck}`
+        : `Click to queue ${escapeHTML(t.title)} next on Deck ${standbyDeck}`;
 
       return `
-        <div class="${cls}" data-idx="${idx}" title="Click to play ${escapeHTML(t.title)}">
+        <div class="${cls}" data-idx="${idx}" title="${rowTitle}">
           <span class="q-idx mono">${String(idx + 1).padStart(2, "0")}</span>
           <div>
             <div class="q-title">${escapeHTML(t.title)}</div>
@@ -330,7 +338,7 @@
       row.addEventListener("click", async () => {
         const idx = Number(row.dataset.idx);
         try {
-          await postJSON("/api/playlist/play-track", { index: idx });
+          await postJSON("/api/playlist/queue-next", { index: idx });
         } catch (err) {
           setPlaylistFeedback(err.message, "error");
           showNotice(err.message, 6000);

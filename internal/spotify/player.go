@@ -281,6 +281,22 @@ func (m *Manager) NextTrack(ctx context.Context, deviceID string) error {
 	return err
 }
 
+// AddToQueue adds a track URI to the user's Spotify Connect playback queue so it plays next.
+func (m *Manager) AddToQueue(ctx context.Context, deviceID string, trackURI string) error {
+	_, baseURL, err := m.userHTTPClient()
+	if err != nil {
+		return err
+	}
+	trackURI = strings.TrimSpace(trackURI)
+	if trackURI == "" {
+		return fmt.Errorf("track URI is required")
+	}
+	endpoint := fmt.Sprintf("%s/me/player/queue?uri=%s", baseURL, url.QueryEscape(trackURI))
+	endpoint = appendDeviceParam(endpoint, deviceID)
+	_, err = m.doSpotifyJSON(ctx, http.MethodPost, endpoint, nil, nil)
+	return err
+}
+
 // SetVolume sets Spotify Connect playback volume (0-100) on the target device.
 func (m *Manager) SetVolume(ctx context.Context, deviceID string, volumePercent int) error {
 	_, baseURL, err := m.userHTTPClient()
