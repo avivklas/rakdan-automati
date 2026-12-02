@@ -103,12 +103,13 @@ func TestListUserPlaylistsPrivateAndPublic(t *testing.T) {
 
 	// 2. Client Credentials (app-only) also returns ErrUserAuthRequired.
 	mgr.method = "client_credentials"
+	mgr.httpClient = http.DefaultClient
 	mgr.client = spotify.New(http.DefaultClient)
 	if _, err := mgr.ListUserPlaylists(context.Background()); !errors.Is(err, ErrUserAuthRequired) {
 		t.Fatalf("expected ErrUserAuthRequired for client_credentials, got %v", err)
 	}
 
-	// 3. Authenticated user via OAuth PKCE returns private + collaborative + public playlists.
+	// 3. Authenticated user via OAuth PKCE handles BOTH Feb 2026 `items` field and legacy `tracks` field.
 	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/me/playlists") {
 			http.NotFound(w, r)
@@ -121,16 +122,18 @@ func TestListUserPlaylistsPrivateAndPublic(t *testing.T) {
 			"offset": 0,
 			"items": []map[string]any{
 				{
+					// Spotify Feb 2026+ schema uses "items" instead of "tracks".
 					"id":            "priv123",
 					"uri":           "spotify:playlist:priv123",
 					"name":          "Secret Rooftop Set",
 					"public":        false,
 					"collaborative": false,
 					"owner":         map[string]any{"id": "aviv", "display_name": "Aviv"},
-					"tracks":        map[string]any{"total": 34},
+					"items":         map[string]any{"href": "https://api.spotify.com/v1/playlists/priv123/items", "total": 34},
 					"images":        []map[string]any{{"url": "https://i.scdn.co/image/priv", "width": 300, "height": 300}},
 				},
 				{
+					// Legacy schema uses "tracks".
 					"id":            "pub456",
 					"uri":           "spotify:playlist:pub456",
 					"name":          "Friday Collab Club",
@@ -146,6 +149,8 @@ func TestListUserPlaylistsPrivateAndPublic(t *testing.T) {
 	defer mockAPI.Close()
 
 	mgr.method = "oauth_pkce"
+	mgr.httpClient = mockAPI.Client()
+	mgr.apiBaseURL = mockAPI.URL
 	mgr.client = spotify.New(mockAPI.Client(), spotify.WithBaseURL(mockAPI.URL+"/"))
 
 	list, err := mgr.ListUserPlaylists(context.Background())
@@ -156,9 +161,75 @@ func TestListUserPlaylistsPrivateAndPublic(t *testing.T) {
 		t.Fatalf("expected 2 playlists, got %d", len(list))
 	}
 	if list[0].ID != "priv123" || list[0].Public || list[0].TrackCount != 34 || list[0].Owner != "Aviv" || list[0].ImageURL != "https://i.scdn.co/image/priv" {
-		t.Errorf("unexpected private playlist entry: %+v", list[0])
+		t.Errorf("unexpected Feb 2026 private playlist entry: %+v", list[0])
 	}
 	if list[1].ID != "pub456" || !list[1].Public || !list[1].Collaborative || list[1].TrackCount != 52 {
-		t.Errorf("unexpected collaborative playlist entry: %+v", list[1])
+		t.Errorf("unexpected legacy collaborative playlist entry: %+v", list[1])
+	}
+}
+
+func TestFetchPlaylistFeb2026AndLegacy(t *testing.T) {
+	// Feb 2026+ schema: GET /playlists/{id} + GET /playlists/{id}/items with `item` wrapper
+	mock2026 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/playlists/pl2026":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":   "pl2026",
+				"name": "chill",
+				"items": map[string]any{
+					"total": 2,
+					"items": []map[string]any{
+						{
+							"item": map[string]any{
+								"id":          "trk1",
+								"uri":         "spotify:track:trk1",
+								"name":        "Sunset Groove",
+								"type":        "track",
+								"duration_ms": 210000,
+								"artists":     []map[string]any{{"name": "Artist One"}},
+							},
+						},
+					},
+				},
+			})
+		case "/playlists/pl2026/items":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total":  2,
+				"offset": 1,
+				"limit":  100,
+				"items": []map[string]any{
+					{
+						"item": map[string]any{
+							"id":          "trk2",
+							"uri":         "spotify:track:trk2",
+							"name":        "Night Pulse",
+							"type":        "track",
+							"duration_ms": 195000,
+							"artists":     []map[string]any{{"name": "Artist Two"}},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock2026.Close()
+
+	mgr := NewManager("")
+	mgr.method = "oauth_pkce"
+	mgr.httpClient = mock2026.Client()
+	mgr.apiBaseURL = mock2026.URL
+
+	name, tracks, err := mgr.FetchPlaylist(context.Background(), "spotify:playlist:pl2026")
+	if err != nil {
+		t.Fatalf("FetchPlaylist (2026 schema) failed: %v", err)
+	}
+	if name != "chill" || len(tracks) != 2 {
+		t.Fatalf("expected chill with 2 tracks, got %q with %d tracks", name, len(tracks))
+	}
+	if tracks[0].Title != "Sunset Groove" || tracks[1].Title != "Night Pulse" {
+		t.Errorf("unexpected parsed tracks: %+v", tracks)
 	}
 }

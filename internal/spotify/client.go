@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -65,13 +66,18 @@ type Manager struct {
 	auth         *spotifyauth.Authenticator
 	oauthCfg     *oauth2.Config
 	token        *oauth2.Token
+	httpClient   *http.Client
+	apiBaseURL   string
 	client       *spotify.Client
 }
 
 // NewManager creates a runtime Spotify credential manager. If tokenFile exists on disk,
 // previously persisted credentials/tokens are restored automatically.
 func NewManager(tokenFile string) *Manager {
-	m := &Manager{tokenFile: tokenFile}
+	m := &Manager{
+		tokenFile:  tokenFile,
+		apiBaseURL: "https://api.spotify.com/v1",
+	}
 	if tokenFile != "" {
 		_ = m.loadFromDisk()
 	}
@@ -127,6 +133,7 @@ func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, c
 	m.clientID = clientID
 	m.clientSecret = clientSecret
 	m.token = tok
+	m.httpClient = httpClient
 	m.client = client
 	m.method = "client_credentials"
 	m.userDisplay = "App Key (Public Only)"
@@ -324,6 +331,7 @@ func (m *Manager) exchangeAuthorizationCode(ctx context.Context, code, state str
 
 	m.mu.Lock()
 	m.token = tok
+	m.httpClient = httpClient
 	m.client = client
 	m.method = "oauth_pkce"
 	m.userDisplay = display
@@ -372,6 +380,7 @@ func (m *Manager) InjectToken(ctx context.Context, accessToken, refreshToken str
 
 	m.mu.Lock()
 	m.token = tok
+	m.httpClient = httpClient
 	m.client = client
 	m.method = "token"
 	m.userDisplay = display
@@ -385,6 +394,7 @@ func (m *Manager) Clear() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.token = nil
+	m.httpClient = nil
 	m.client = nil
 	m.method = ""
 	m.userDisplay = ""
@@ -400,15 +410,127 @@ func (m *Manager) Clear() error {
 // a logged-in Spotify user (e.g., unauthenticated or Client Credentials app-only auth).
 var ErrUserAuthRequired = errors.New("browsing your Spotify library requires Full Account (OAuth PKCE) or a user access token")
 
+type apiPlaylistRef struct {
+	Href  string `json:"href"`
+	Total int    `json:"total"`
+}
+
+type apiImage struct {
+	URL    string `json:"url"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
+
+type apiSimplePlaylist struct {
+	ID            string          `json:"id"`
+	URI           string          `json:"uri"`
+	Name          string          `json:"name"`
+	Public        *bool           `json:"public"`
+	Collaborative bool            `json:"collaborative"`
+	Owner         struct {
+		ID          string `json:"id"`
+		DisplayName string `json:"display_name"`
+	} `json:"owner"`
+	Images []apiImage      `json:"images"`
+	Items  *apiPlaylistRef `json:"items"`  // Spotify Feb 2026+ Web API
+	Tracks *apiPlaylistRef `json:"tracks"` // Legacy / Extended-quota Spotify Web API
+}
+
+type apiUserPlaylistsPage struct {
+	Items  []apiSimplePlaylist `json:"items"`
+	Total  int                 `json:"total"`
+	Limit  int                 `json:"limit"`
+	Offset int                 `json:"offset"`
+	Next   string              `json:"next"`
+}
+
+type apiTrackObj struct {
+	ID         string `json:"id"`
+	URI        string `json:"uri"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	DurationMs int    `json:"duration_ms"`
+	Artists    []struct {
+		Name string `json:"name"`
+	} `json:"artists"`
+}
+
+type apiPlaylistEntry struct {
+	IsLocal bool         `json:"is_local"`
+	Item    *apiTrackObj `json:"item"`  // Spotify Feb 2026+ Web API
+	Track   *apiTrackObj `json:"track"` // Legacy Spotify Web API
+}
+
+type apiPlaylistItemsPage struct {
+	Items  []apiPlaylistEntry `json:"items"`
+	Total  int                `json:"total"`
+	Limit  int                `json:"limit"`
+	Offset int                `json:"offset"`
+	Next   string             `json:"next"`
+}
+
+type apiFullPlaylist struct {
+	ID     string                `json:"id"`
+	Name   string                `json:"name"`
+	Items  *apiPlaylistItemsPage `json:"items"`  // Spotify Feb 2026+ Web API
+	Tracks *apiPlaylistItemsPage `json:"tracks"` // Legacy Spotify Web API
+}
+
+type apiErrorEnvelope struct {
+	Error struct {
+		Status  int    `json:"status"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (m *Manager) doSpotifyGET(ctx context.Context, httpClient *http.Client, endpoint string, out any) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return resp.StatusCode, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var env apiErrorEnvelope
+		if json.Unmarshal(body, &env) == nil && env.Error.Message != "" {
+			return resp.StatusCode, fmt.Errorf("spotify API %d: %s", resp.StatusCode, env.Error.Message)
+		}
+		return resp.StatusCode, fmt.Errorf("spotify API HTTP %d", resp.StatusCode)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return resp.StatusCode, fmt.Errorf("decode spotify JSON: %w", err)
+	}
+	return resp.StatusCode, nil
+}
+
+func (m *Manager) baseURL() string {
+	m.mu.RLock()
+	base := m.apiBaseURL
+	m.mu.RUnlock()
+	if base == "" {
+		return "https://api.spotify.com/v1"
+	}
+	return strings.TrimRight(base, "/")
+}
+
 // ListUserPlaylists fetches the signed-in user's owned and followed playlists
-// (including private and collaborative playlists) using zmb3/spotify/v2.
+// (including private and collaborative playlists), supporting both Spotify's
+// February 2026+ `items` schema and legacy `tracks` schema.
 func (m *Manager) ListUserPlaylists(ctx context.Context) ([]dj.PlaylistSummary, error) {
 	m.mu.RLock()
-	client := m.client
+	httpClient := m.httpClient
 	method := m.method
 	m.mu.RUnlock()
 
-	if client == nil || method == "client_credentials" {
+	if httpClient == nil || method == "client_credentials" {
 		return nil, ErrUserAuthRequired
 	}
 
@@ -416,17 +538,15 @@ func (m *Manager) ListUserPlaylists(ctx context.Context) ([]dj.PlaylistSummary, 
 		pageLimit   = 50
 		maxReturned = 200
 	)
+	base := m.baseURL()
 	playlists := make([]dj.PlaylistSummary, 0, pageLimit)
 	for offset := 0; len(playlists) < maxReturned; offset += pageLimit {
-		page, err := client.CurrentUsersPlaylists(
-			ctx,
-			spotify.Limit(pageLimit),
-			spotify.Offset(offset),
-		)
-		if err != nil {
+		endpoint := fmt.Sprintf("%s/me/playlists?limit=%d&offset=%d", base, pageLimit, offset)
+		var page apiUserPlaylistsPage
+		if _, err := m.doSpotifyGET(ctx, httpClient, endpoint, &page); err != nil {
 			return nil, fmt.Errorf("list spotify playlists offset=%d: %w", offset, err)
 		}
-		for _, pl := range page.Playlists {
+		for _, pl := range page.Items {
 			owner := pl.Owner.DisplayName
 			if owner == "" {
 				owner = pl.Owner.ID
@@ -441,31 +561,44 @@ func (m *Manager) ListUserPlaylists(ctx context.Context) ([]dj.PlaylistSummary, 
 					}
 				}
 			}
+
+			// Spotify Feb 2026 renamed SimplifiedPlaylist.tracks -> items.
+			trackCount := 0
+			switch {
+			case pl.Items != nil && (pl.Items.Total > 0 || pl.Items.Href != ""):
+				trackCount = pl.Items.Total
+			case pl.Tracks != nil:
+				trackCount = pl.Tracks.Total
+			}
+
+			isPublic := pl.Public != nil && *pl.Public
 			playlists = append(playlists, dj.PlaylistSummary{
-				ID:            string(pl.ID),
-				URI:           string(pl.URI),
+				ID:            pl.ID,
+				URI:           pl.URI,
 				Name:          pl.Name,
 				Owner:         owner,
-				TrackCount:    int(pl.Tracks.Total),
+				TrackCount:    trackCount,
 				ImageURL:      imageURL,
-				Public:        pl.IsPublic,
+				Public:        isPublic,
 				Collaborative: pl.Collaborative,
 			})
 		}
-		if len(page.Playlists) < pageLimit || offset+len(page.Playlists) >= int(page.Total) {
+		if len(page.Items) < pageLimit || (page.Total > 0 && offset+len(page.Items) >= page.Total) || (page.Total == 0 && page.Next == "") {
 			break
 		}
 	}
 	return playlists, nil
 }
 
-// FetchPlaylist loads a Spotify playlist by URI, web URL, or raw playlist ID using zmb3/spotify/v2.
+// FetchPlaylist loads a Spotify playlist by URI, web URL, or raw playlist ID,
+// supporting both Spotify's February 2026+ `/playlists/{id}/items` (`item` wrapper)
+// and legacy `/playlists/{id}/tracks` (`track` wrapper).
 func (m *Manager) FetchPlaylist(ctx context.Context, playlistRef string) (string, []dj.PlaylistTrack, error) {
 	m.mu.RLock()
-	client := m.client
+	httpClient := m.httpClient
 	m.mu.RUnlock()
 
-	if client == nil {
+	if httpClient == nil {
 		return "", nil, errors.New("spotify is not authenticated; configure credentials in Setup panel")
 	}
 
@@ -474,51 +607,93 @@ func (m *Manager) FetchPlaylist(ctx context.Context, playlistRef string) (string
 		return "", nil, err
 	}
 
-	pl, err := client.GetPlaylist(ctx, playlistID)
+	base := m.baseURL()
+	var pl apiFullPlaylist
+	status, err := m.doSpotifyGET(ctx, httpClient, fmt.Sprintf("%s/playlists/%s", base, url.PathEscape(string(playlistID))), &pl)
 	if err != nil {
+		if status == http.StatusForbidden {
+			return "", nil, errors.New("spotify blocked reading this playlist (in Dev Mode, Spotify only allows loading playlists you own or collaborate on)")
+		}
 		return "", nil, fmt.Errorf("fetch spotify playlist %q: %w", playlistID, err)
 	}
 
-	tracks := make([]dj.PlaylistTrack, 0, pl.Tracks.Total)
-	const pageLimit = 100
-	for offset := 0; ; offset += pageLimit {
-		page, err := client.GetPlaylistItems(
-			ctx,
-			playlistID,
-			spotify.Limit(pageLimit),
-			spotify.Offset(offset),
-		)
-		if err != nil {
-			return "", nil, fmt.Errorf("fetch playlist items offset=%d: %w", offset, err)
-		}
-		for _, item := range page.Items {
-			if item.Track.Track == nil {
+	var tracks []dj.PlaylistTrack
+	appendEntries := func(entries []apiPlaylistEntry) {
+		for _, entry := range entries {
+			tr := entry.Item
+			if tr == nil {
+				tr = entry.Track
+			}
+			if tr == nil || tr.ID == "" {
 				continue
 			}
-			ft := item.Track.Track
-			artists := make([]string, 0, len(ft.Artists))
-			for _, a := range ft.Artists {
-				artists = append(artists, a.Name)
+			if tr.Type != "" && tr.Type != "track" {
+				continue
+			}
+			artists := make([]string, 0, len(tr.Artists))
+			for _, a := range tr.Artists {
+				if a.Name != "" {
+					artists = append(artists, a.Name)
+				}
 			}
 			artistStr := strings.Join(artists, ", ")
 			if artistStr == "" {
 				artistStr = "Unknown Artist"
 			}
 			tracks = append(tracks, dj.PlaylistTrack{
-				ID:       string(ft.ID),
-				URI:      string(ft.URI),
-				Title:    ft.Name,
+				ID:       tr.ID,
+				URI:      tr.URI,
+				Title:    tr.Name,
 				Artist:   artistStr,
-				Duration: time.Duration(ft.Duration) * time.Millisecond,
+				Duration: time.Duration(tr.DurationMs) * time.Millisecond,
 			})
 		}
-		if len(page.Items) < pageLimit || offset+len(page.Items) >= int(page.Total) {
-			break
+	}
+
+	// Start with any items already embedded in GET /playlists/{id}.
+	embeddedPage := pl.Items
+	if embeddedPage == nil {
+		embeddedPage = pl.Tracks
+	}
+	startOffset := 0
+	totalExpected := 0
+	if embeddedPage != nil && len(embeddedPage.Items) > 0 {
+		appendEntries(embeddedPage.Items)
+		startOffset = len(embeddedPage.Items)
+		totalExpected = embeddedPage.Total
+	}
+
+	// Fetch remaining pages (or all pages if not embedded) using /items (Feb 2026+) with fallback to /tracks.
+	if totalExpected == 0 || startOffset < totalExpected {
+		const pageLimit = 100
+		itemsSubpath := "items"
+		for offset := startOffset; ; offset += pageLimit {
+			endpoint := fmt.Sprintf("%s/playlists/%s/%s?limit=%d&offset=%d", base, url.PathEscape(string(playlistID)), itemsSubpath, pageLimit, offset)
+			var page apiPlaylistItemsPage
+			code, err := m.doSpotifyGET(ctx, httpClient, endpoint, &page)
+			if err != nil {
+				if itemsSubpath == "items" && (code == http.StatusNotFound || code == http.StatusBadRequest) {
+					itemsSubpath = "tracks"
+					offset -= pageLimit
+					continue
+				}
+				if code == http.StatusForbidden {
+					if len(tracks) > 0 {
+						break
+					}
+					return pl.Name, nil, errors.New("Spotify Dev Mode only allows loading tracks from playlists you own or collaborate on — copy this playlist to your own Spotify account to mix it")
+				}
+				return pl.Name, nil, fmt.Errorf("fetch playlist items offset=%d: %w", offset, err)
+			}
+			appendEntries(page.Items)
+			if len(page.Items) < pageLimit || (page.Total > 0 && offset+len(page.Items) >= page.Total) || (page.Total == 0 && page.Next == "") {
+				break
+			}
 		}
 	}
 
 	if len(tracks) == 0 {
-		return pl.Name, nil, errors.New("spotify playlist contains no playable tracks")
+		return pl.Name, nil, errors.New("spotify returned 0 playable tracks for this playlist (in Dev Mode, Spotify restricts reading tracks of playlists owned by other users — try one of your own playlists)")
 	}
 	return pl.Name, tracks, nil
 }
@@ -629,7 +804,9 @@ func (m *Manager) loadFromDisk() error {
 			ClientSecret: m.clientSecret,
 			TokenURL:     spotifyauth.TokenURL,
 		}
-		m.client = spotify.New(cfg.Client(context.Background()), spotify.WithRetry(true))
+		httpClient := cfg.Client(context.Background())
+		m.httpClient = httpClient
+		m.client = spotify.New(httpClient, spotify.WithRetry(true))
 		return nil
 	}
 
@@ -640,6 +817,7 @@ func (m *Manager) loadFromDisk() error {
 		} else {
 			httpClient = oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(m.token))
 		}
+		m.httpClient = httpClient
 		m.client = spotify.New(httpClient, spotify.WithRetry(true))
 	}
 	return nil
