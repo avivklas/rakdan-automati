@@ -254,6 +254,14 @@
       drawMarker(cues.cueIn, cues.inLabel, "#38b272", 21);
     } else {
       drawMarker(cues.cueIn, cues.inLabel, "#38b272", 10);
+      if (
+        plan &&
+        plan.incoming_track_id === track.id &&
+        typeof plan.incoming_start === "number" &&
+        Math.abs(plan.incoming_start - cues.cueIn) > 1.5e9
+      ) {
+        drawMarker(plan.incoming_start, "MIX IN", "#e2a93b", 21);
+      }
     }
     drawMarker(cues.cueOut, cues.outLabel, "#dc5c57", 10);
     if (plan && plan.outgoing_track_id === track.id && plan.trigger_time > 0) {
