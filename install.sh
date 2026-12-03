@@ -12,6 +12,7 @@ set -euo pipefail
 #   --demo            Start automatically in Demo Party Set mode on boot
 #   --tls             Enable built-in HTTPS (auto-generated self-signed TLS cert on :8443)
 #   --no-raspotify    Skip automatic Raspotify (Spotify Connect speaker) installation
+#   --lan-discovery   Keep Spotify Connect speaker visible to other accounts on your Wi-Fi
 #   --version vX.Y.Z  Install a specific release tag instead of latest
 #   --uninstall       Stop, disable, and remove the service & binary
 
@@ -20,9 +21,12 @@ VERSION="${RAKDAN_VERSION:-latest}"
 DEMO_MODE="${RAKDAN_DEMO:-false}"
 TLS_MODE="${RAKDAN_TLS:-false}"
 INSTALL_RASPOTIFY="${RAKDAN_INSTALL_RASPOTIFY:-true}"
+LIBRESPOT_DISCOVERY="${RAKDAN_LIBRESPOT_DISCOVERY:-false}"
+LIBRESPOT_DISCOVERY_SET="false"
 UNINSTALL="false"
 
 INSTALL_BIN="/usr/local/bin/rakdan-automati"
+LIBRESPOT_LAUNCHER="/usr/local/bin/rakdan-librespot-launch"
 SERVICE_NAME="rakdan-automati"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 CONFIG_DIR="/etc/rakdan-automati"
@@ -48,6 +52,11 @@ while [[ $# -gt 0 ]]; do
       INSTALL_RASPOTIFY="false"
       shift
       ;;
+    --lan-discovery)
+      LIBRESPOT_DISCOVERY="true"
+      LIBRESPOT_DISCOVERY_SET="true"
+      shift
+      ;;
     --version)
       [[ $# -ge 2 ]] || err "--version requires an argument (e.g. v0.1.0)"
       VERSION="$2"
@@ -63,7 +72,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -84,7 +93,7 @@ if [[ "$UNINSTALL" == "true" ]]; then
     rm -f "${SERVICE_FILE}" /etc/systemd/system/rakdan-librespot.service
     systemctl daemon-reload || true
   fi
-  rm -f "${INSTALL_BIN}"
+  rm -f "${INSTALL_BIN}" "${LIBRESPOT_LAUNCHER}"
   log "Removed binary and systemd services."
   log "Config (${CONFIG_DIR}) and tokens (${DATA_DIR}) were preserved. Delete manually if desired."
   exit 0
@@ -260,6 +269,89 @@ if [[ "${INSTALL_RASPOTIFY}" == "true" ]]; then
         fi
       done
 
+      log "Installing headless Spotify PCM pipe decoder launcher (${LIBRESPOT_LAUNCHER})..."
+      cat > "${LIBRESPOT_LAUNCHER}" <<'LAUNCHER_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+LIBRESPOT_BIN="${RAKDAN_LIBRESPOT_BIN:-$(command -v librespot)}"
+PIPE_PATH="${RAKDAN_LIBRESPOT_PIPE:-/run/rakdan-automati/librespot.pcm}"
+CACHE_DIR="${RAKDAN_LIBRESPOT_CACHE_DIR:-/var/lib/rakdan-automati/librespot-cache}"
+CREDS_FILE="${CACHE_DIR}/credentials.json"
+ALLOW_DISCOVERY="$(printf '%s' "${RAKDAN_LIBRESPOT_DISCOVERY:-false}" | tr '[:upper:]' '[:lower:]')"
+PAIR_SETTLE_SEC="${RAKDAN_LIBRESPOT_PAIR_SETTLE_SEC:-3}"
+PAIR_POLL_SEC="${RAKDAN_LIBRESPOT_PAIR_POLL_SEC:-2}"
+
+if [[ ! -p "${PIPE_PATH}" ]]; then
+  mkfifo -m 0660 "${PIPE_PATH}"
+fi
+
+BASE_ARGS=(
+  --name "Rakdan Automati"
+  --backend pipe
+  --device "${PIPE_PATH}"
+  --format S16
+  --bitrate 320
+  --initial-volume 100
+  --disable-gapless
+  --system-cache "${CACHE_DIR}"
+  --cache "${CACHE_DIR}"
+  --cache-size-limit 512M
+)
+
+if [[ "${ALLOW_DISCOVERY}" == "true" || "${ALLOW_DISCOVERY}" == "1" || "${ALLOW_DISCOVERY}" == "yes" ]]; then
+  echo "[rakdan-librespot] LAN discovery enabled (RAKDAN_LIBRESPOT_DISCOVERY=${ALLOW_DISCOVERY})."
+  exec "${LIBRESPOT_BIN}" "${BASE_ARGS[@]}"
+fi
+
+if [[ -s "${CREDS_FILE}" ]]; then
+  echo "[rakdan-librespot] Cached credentials found; starting in private mode (--disable-discovery — hidden from other Wi-Fi devices)."
+  exec "${LIBRESPOT_BIN}" "${BASE_ARGS[@]}" --disable-discovery
+fi
+
+echo "[rakdan-librespot] No cached credentials yet (${CREDS_FILE}); temporarily enabling LAN discovery for one-time Spotify pairing."
+echo "[rakdan-librespot] Tap 'Rakdan Automati' in your Spotify app once — LAN discovery will disable automatically right after pairing."
+
+"${LIBRESPOT_BIN}" "${BASE_ARGS[@]}" &
+CHILD_PID=$!
+SLEEP_PID=""
+
+forward_signal() {
+  if [[ -n "${SLEEP_PID}" ]]; then
+    kill -TERM "${SLEEP_PID}" 2>/dev/null || true
+  fi
+  kill -TERM "${CHILD_PID}" 2>/dev/null || true
+  wait "${CHILD_PID}" 2>/dev/null || true
+  exit 0
+}
+trap forward_signal TERM INT
+
+while kill -0 "${CHILD_PID}" 2>/dev/null; do
+  if [[ -s "${CREDS_FILE}" ]]; then
+    sleep "${PAIR_SETTLE_SEC}"
+    echo "[rakdan-librespot] Pairing credentials saved (${CREDS_FILE}); switching to private mode (--disable-discovery)..."
+    kill -TERM "${CHILD_PID}" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "${CHILD_PID}" 2>/dev/null || break
+      sleep 0.5
+    done
+    if kill -0 "${CHILD_PID}" 2>/dev/null; then
+      kill -KILL "${CHILD_PID}" 2>/dev/null || true
+    fi
+    wait "${CHILD_PID}" 2>/dev/null || true
+    trap - TERM INT
+    exec "${LIBRESPOT_BIN}" "${BASE_ARGS[@]}" --disable-discovery
+  fi
+  sleep "${PAIR_POLL_SEC}" &
+  SLEEP_PID=$!
+  wait "${SLEEP_PID}" 2>/dev/null || true
+  SLEEP_PID=""
+done
+
+wait "${CHILD_PID}"
+LAUNCHER_EOF
+      chmod 0755 "${LIBRESPOT_LAUNCHER}"
+
       log "Installing headless Spotify PCM pipe decoder service (${LIBRESPOT_SERVICE})..."
       cat > "${LIBRESPOT_SERVICE_FILE}" <<EOF
 [Unit]
@@ -274,8 +366,11 @@ Group=${SERVICE_USER}
 RuntimeDirectory=rakdan-automati
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
+Environment=RAKDAN_LIBRESPOT_BIN=${LIBRESPOT_BIN}
+Environment=RAKDAN_LIBRESPOT_CACHE_DIR=${LIBRESPOT_CACHE_DIR}
+EnvironmentFile=-${ENV_FILE}
 ExecStartPre=/bin/sh -c 'test -p ${LIBRESPOT_PIPE_PATH} || mkfifo -m 0660 ${LIBRESPOT_PIPE_PATH}'
-ExecStart=${LIBRESPOT_BIN} --name "Rakdan Automati" --backend pipe --device ${LIBRESPOT_PIPE_PATH} --format S16 --bitrate 320 --initial-volume 100 --disable-gapless --system-cache ${LIBRESPOT_CACHE_DIR} --cache ${LIBRESPOT_CACHE_DIR} --cache-size-limit 512M
+ExecStart=${LIBRESPOT_LAUNCHER}
 Restart=always
 RestartSec=3
 
@@ -292,6 +387,18 @@ EOF
 RAKDAN_LIBRESPOT_PIPE=${LIBRESPOT_PIPE_PATH}
 RAKDAN_SYNTH_FALLBACK=false
 EOF
+      fi
+
+      # Configure private speaker mode (disable LAN/mDNS discovery once paired) unless already configured.
+      if ! grep -q '^RAKDAN_LIBRESPOT_DISCOVERY=' "${ENV_FILE}" 2>/dev/null; then
+        cat >> "${ENV_FILE}" <<EOF
+
+# Hide "Rakdan Automati" speaker from other devices on your Wi-Fi once paired (disables LAN/mDNS discovery).
+# Set to true only if you want other Spotify accounts on your LAN to see/pair with the speaker.
+RAKDAN_LIBRESPOT_DISCOVERY=${LIBRESPOT_DISCOVERY}
+EOF
+      elif [[ "${LIBRESPOT_DISCOVERY_SET}" == "true" ]]; then
+        sed -i "s/^RAKDAN_LIBRESPOT_DISCOVERY=.*/RAKDAN_LIBRESPOT_DISCOVERY=${LIBRESPOT_DISCOVERY}/" "${ENV_FILE}"
       fi
       RASPOTIFY_STATUS="pipe_active"
     fi
@@ -346,6 +453,14 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
   echo "  Config File    : ${ENV_FILE}"
   if [[ "${RASPOTIFY_STATUS}" == "pipe_active" ]]; then
     echo "  Spotify DSP    : ACTIVE (rakdan-librespot -> ${LIBRESPOT_PIPE_PATH} -> FFT Analyzer + Beatmatched Mixer)"
+    EFFECTIVE_DISCOVERY="$(grep -E '^RAKDAN_LIBRESPOT_DISCOVERY=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr '[:upper:]' '[:lower:]' || echo "false")"
+    if [[ "${EFFECTIVE_DISCOVERY}" == "true" || "${EFFECTIVE_DISCOVERY}" == "1" || "${EFFECTIVE_DISCOVERY}" == "yes" ]]; then
+      echo "  Speaker Privacy: LAN DISCOVERY ENABLED (visible to other devices on Wi-Fi)"
+    elif [[ -s "${LIBRESPOT_CACHE_DIR}/credentials.json" ]]; then
+      echo "  Speaker Privacy: PRIVATE (--disable-discovery active; hidden from other Wi-Fi devices)"
+    else
+      echo "  Speaker Privacy: PAIRING MODE (tap 'Rakdan Automati' in Spotify once; auto-hides from other Wi-Fi devices after)"
+    fi
   fi
   echo "  View Logs      : sudo journalctl -u ${SERVICE_NAME} -u ${LIBRESPOT_SERVICE} -f"
   echo "  Restart        : sudo systemctl restart ${LIBRESPOT_SERVICE} ${SERVICE_NAME}"

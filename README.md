@@ -94,6 +94,18 @@ RAKDAN_AUTH_USER=dj
 RAKDAN_AUTH_PASS=your-password
 ```
 
+### Spotify Speaker Privacy (Hidden From Other Wi-Fi Devices)
+
+By default (`RAKDAN_LIBRESPOT_DISCOVERY=false`), `rakdan-librespot` automatically disables LAN/mDNS Zeroconf discovery (`--disable-discovery`) as soon as your Spotify account is paired once and cached in `/var/lib/rakdan-automati/librespot-cache/credentials.json`. Other phones and accounts on the same Wi-Fi will not see `"Rakdan Automati"` in their Spotify app, while your own account continues to control it normally over Spotify Connect.
+
+- **Re-pair a different Spotify account:**
+  ```bash
+  sudo rm -f /var/lib/rakdan-automati/librespot-cache/credentials.json
+  sudo systemctl restart rakdan-librespot
+  ```
+  It will briefly re-enable LAN discovery for one-time pairing and automatically lock back down right after you tap `"Rakdan Automati"` in Spotify.
+- **Keep speaker visible to other accounts on your Wi-Fi:** set `RAKDAN_LIBRESPOT_DISCOVERY=true` in `/etc/rakdan-automati/rakdan-automati.env` (or pass `--lan-discovery` to `install.sh`) and run `sudo systemctl restart rakdan-librespot`.
+
 ## Local Development & Building
 
 ```bash
