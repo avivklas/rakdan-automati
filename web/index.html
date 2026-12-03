@@ -272,6 +272,18 @@
         </div>
       </div>
 
+      <div class="strategy-row" aria-label="Auto Cue and Mix Strategy">
+        <div class="strategy-head">
+          <span class="strategy-label mono">CUE STRATEGY</span>
+          <span id="strategy-desc" class="strategy-desc">Classic energy-threshold cue-in/out &amp; midpoint bass swap</span>
+        </div>
+        <div class="strategy-selector" role="group" aria-label="Auto Cue Strategy">
+          <button class="strategy-btn active" data-strategy="conservative" type="button" title="Classic high-energy cue-in/out with midpoint bass swap">Conservative</button>
+          <button class="strategy-btn" data-strategy="keep_the_beat" type="button" title="Always start where the beat starts — never cue into a no-beat phase">Keep the Beat</button>
+          <button class="strategy-btn" data-strategy="mashup" type="button" title="Keep outgoing beat, mash incoming voice/melody over it, then phase the beat in">Mashup</button>
+        </div>
+      </div>
+
       <div class="speaker-row" aria-label="Playback Output and Spotify Connect Speaker">
         <span id="backend-badge" class="backend-badge mono">LOCAL DSP</span>
         <select id="select-spotify-device" class="device-select" aria-label="Spotify Connect Speaker">

@@ -90,6 +90,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/playlist/play-track", s.handlePlayTrack)
 	s.mux.HandleFunc("/api/playlist/queue-next", s.handleQueueNext)
 	s.mux.HandleFunc("/api/mode", s.handleSetMode)
+	s.mux.HandleFunc("/api/strategy", s.handleSetStrategy)
 
 	// Immediate DJ transport controls & Raspberry Pi system hardware volume.
 	s.mux.HandleFunc("/api/control/play", s.handleControl(dj.CmdPlay))
@@ -384,8 +385,9 @@ func (s *Server) handleQueueNext(w http.ResponseWriter, r *http.Request) {
 }
 
 type loadPlaylistRequest struct {
-	URI  string `json:"uri"`
-	Mode string `json:"mode"`
+	URI      string `json:"uri"`
+	Mode     string `json:"mode"`
+	Strategy string `json:"strategy"`
 }
 
 func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
@@ -405,6 +407,10 @@ func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mode := dj.ParsePlaybackMode(req.Mode)
+	var strategy dj.CueStrategy
+	if strings.TrimSpace(req.Strategy) != "" {
+		strategy = dj.ParseCueStrategy(req.Strategy)
+	}
 
 	var (
 		name   string
@@ -432,6 +438,7 @@ func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
 		PlaylistURI:  uri,
 		Tracks:       tracks,
 		Mode:         mode,
+		Strategy:     strategy,
 	})
 	if err != nil {
 		log.Printf("[playlist] controller rejected %q: %v", name, err)
@@ -444,6 +451,7 @@ func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
 		"playlist_name":      name,
 		"track_count":        len(tracks),
 		"mode":               mode,
+		"cue_strategy":       snap.CueStrategy,
 		"playback_backend":   snap.PlaybackBackend,
 		"active_device_name": snap.ActiveDeviceName,
 	})
@@ -469,6 +477,28 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "mode": mode})
+}
+
+type setStrategyRequest struct {
+	Strategy string `json:"strategy"`
+}
+
+func (s *Server) handleSetStrategy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req setStrategyRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	strategy := dj.ParseCueStrategy(req.Strategy)
+	if err := s.controller.SendCommand(r.Context(), dj.Command{Type: dj.CmdSetStrategy, Strategy: strategy}); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "strategy": strategy})
 }
 
 type setVolumeRequest struct {

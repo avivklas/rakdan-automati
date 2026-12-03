@@ -531,3 +531,98 @@ func TestControllerSpotifyConnectQueueNextChangesDeckBWithoutInterruptingDeckA(t
 	}
 	t.Fatal("timed out waiting for AddToQueue to be called near track end")
 }
+
+type richBeatAnalyzer struct{}
+
+func (richBeatAnalyzer) Enqueue(track PlaylistTrack, resultCh chan AnalyzedTrack) {
+	go func() {
+		resultCh <- AnalyzedTrack{
+			TrackID: track.ID,
+			Meta: TrackMetadata{
+				ID:            track.ID,
+				URI:           track.URI,
+				Title:         track.Title,
+				Artist:        track.Artist,
+				Duration:      180 * time.Second,
+				BPM:           120.0,
+				Key:           "8A",
+				OptimalCueIn:  2 * time.Second,
+				OptimalCueOut: 170 * time.Second,
+				BeatCueIn:     14 * time.Second,
+				BeatCueOut:    152 * time.Second,
+				MelodyCueIn:   2 * time.Second,
+				HasBeat:       true,
+				Analyzed:      true,
+			},
+			PCM: struct{}{},
+		}
+	}()
+}
+
+func TestControllerSetStrategyLiveRearmsStandby(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mixer := newRecordingMixer()
+	ctrl := NewController(mixer, richBeatAnalyzer{}, stubAuth{canList: false})
+	go ctrl.Run(ctx)
+
+	tracks := []PlaylistTrack{
+		{ID: "s1", Title: "Song 1", Artist: "A", Duration: 180 * time.Second},
+		{ID: "s2", Title: "Song 2", Artist: "B", Duration: 180 * time.Second},
+	}
+
+	if err := ctrl.SendCommand(ctx, Command{
+		Type:         CmdLoadPlaylist,
+		PlaylistName: "Strategy Test Set",
+		PlaylistURI:  "demo:party",
+		Tracks:       tracks,
+		Mode:         ModeSequential,
+	}); err != nil {
+		t.Fatalf("CmdLoadPlaylist failed: %v", err)
+	}
+
+	// Default strategy is conservative -> IncomingStart == OptimalCueIn (2s).
+	snap := waitSnapshot(t, ctrl, func(s TelemetrySnapshot) bool {
+		return s.DeckA.Track != nil && s.DeckB.Track != nil && s.CurrentPlan != nil
+	})
+	if snap.CueStrategy != StrategyConservative || snap.CurrentPlan.Strategy != StrategyConservative {
+		t.Fatalf("expected default conservative strategy, got snap=%q plan=%+v", snap.CueStrategy, snap.CurrentPlan)
+	}
+	if snap.CurrentPlan.IncomingStart != 2*time.Second {
+		t.Fatalf("expected conservative IncomingStart=2s, got %v", snap.CurrentPlan.IncomingStart)
+	}
+
+	// Switch live to keep_the_beat -> Deck A stays playing, Deck B plan re-arms with BeatCueIn (14s).
+	if err := ctrl.SendCommand(ctx, Command{Type: CmdSetStrategy, Strategy: StrategyKeepTheBeat}); err != nil {
+		t.Fatalf("CmdSetStrategy(keep_the_beat) failed: %v", err)
+	}
+	snap = ctrl.Snapshot()
+	if snap.CueStrategy != StrategyKeepTheBeat {
+		t.Fatalf("expected CueStrategy=keep_the_beat, got %q", snap.CueStrategy)
+	}
+	if !snap.DeckA.Playing || snap.DeckA.Track.ID != "s1" {
+		t.Fatalf("expected Deck A to stay playing s1 uninterrupted, got %+v", snap.DeckA)
+	}
+	if snap.CurrentPlan == nil || snap.CurrentPlan.Strategy != StrategyKeepTheBeat || snap.CurrentPlan.IncomingStart != 14*time.Second {
+		t.Fatalf("expected re-armed KeepTheBeat plan with IncomingStart=14s, got %+v", snap.CurrentPlan)
+	}
+
+	// Switch live to mashup -> re-arms with melody lead-in before BeatCueIn and BeatSwapProgress.
+	if err := ctrl.SendCommand(ctx, Command{Type: CmdSetStrategy, Strategy: StrategyMashup}); err != nil {
+		t.Fatalf("CmdSetStrategy(mashup) failed: %v", err)
+	}
+	snap = ctrl.Snapshot()
+	if snap.CueStrategy != StrategyMashup {
+		t.Fatalf("expected CueStrategy=mashup, got %q", snap.CueStrategy)
+	}
+	if snap.CurrentPlan == nil || snap.CurrentPlan.Strategy != StrategyMashup {
+		t.Fatalf("expected re-armed Mashup plan, got %+v", snap.CurrentPlan)
+	}
+	if snap.CurrentPlan.IncomingStart >= 14*time.Second {
+		t.Fatalf("expected Mashup IncomingStart < BeatCueIn(14s), got %v", snap.CurrentPlan.IncomingStart)
+	}
+	if snap.CurrentPlan.BeatSwapProgress < 0.40 || snap.CurrentPlan.BeatSwapProgress > 0.80 {
+		t.Fatalf("expected Mashup BeatSwapProgress in [0.40, 0.80], got %.3f", snap.CurrentPlan.BeatSwapProgress)
+	}
+}

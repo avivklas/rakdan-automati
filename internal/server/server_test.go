@@ -137,6 +137,25 @@ func TestServerEndToEndTelemetryAndControls(t *testing.T) {
 		t.Fatalf("POST /api/mode returned %d", modeRes.StatusCode)
 	}
 
+	stratRes := post("/api/strategy", map[string]string{"strategy": "mashup"})
+	var stratBody map[string]any
+	_ = json.NewDecoder(stratRes.Body).Decode(&stratBody)
+	stratRes.Body.Close()
+	if stratRes.StatusCode != http.StatusOK || stratBody["strategy"] != "mashup" {
+		t.Fatalf("unexpected POST /api/strategy response: status=%d body=%+v", stratRes.StatusCode, stratBody)
+	}
+	if gotStrat := ctrl.Snapshot().CueStrategy; gotStrat != dj.StrategyMashup {
+		t.Fatalf("expected snapshot CueStrategy=mashup, got %q", gotStrat)
+	}
+
+	stratRes2 := post("/api/strategy", map[string]string{"strategy": "keep-the-beat"})
+	var stratBody2 map[string]any
+	_ = json.NewDecoder(stratRes2.Body).Decode(&stratBody2)
+	stratRes2.Body.Close()
+	if stratRes2.StatusCode != http.StatusOK || stratBody2["strategy"] != "keep_the_beat" {
+		t.Fatalf("unexpected POST /api/strategy(keep-the-beat) response: status=%d body=%+v", stratRes2.StatusCode, stratBody2)
+	}
+
 	volRes := post("/api/control/volume", map[string]any{"volume": 0.42, "muted": true})
 	var volBody map[string]any
 	_ = json.NewDecoder(volRes.Body).Decode(&volBody)

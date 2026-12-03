@@ -32,6 +32,7 @@ type deckRuntime struct {
 	id         dj.DeckID
 	buffer     *Buffer
 	meta       *dj.TrackMetadata
+	cueStart   time.Duration
 	pos        float64
 	playing    bool
 	tempoRatio float64
@@ -209,6 +210,7 @@ func (m *AudioMixer) LoadDeck(id dj.DeckID, meta dj.TrackMetadata, buf *Buffer, 
 	mCopy := meta
 	d.meta = &mCopy
 	d.buffer = buf
+	d.cueStart = cueStart
 	d.analyzing = false
 	d.eqFilter.Reset()
 	d.resetUnity()
@@ -335,7 +337,7 @@ func (m *AudioMixer) ForceSwapToStandby() (dj.DeckID, string, string, bool) {
 
 	inDeck.eqFilter.Reset()
 	inDeck.resetUnity()
-	inDeck.pos = inDeck.buffer.FrameForDuration(inDeck.meta.OptimalCueIn)
+	inDeck.pos = inDeck.buffer.FrameForDuration(inDeck.cueStart)
 	inDeck.playing = true
 
 	m.transition = nil
@@ -375,7 +377,13 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 	inBeatSec := 60.0 / inBPM
 	baseStartSec := plan.IncomingStart.Seconds()
 	inOffset := inDeck.meta.FirstBeatOffset.Seconds()
-	nearestBeat := math.Round((baseStartSec - inOffset) / inBeatSec)
+	var nearestBeat float64
+	if plan.Strategy == dj.StrategyKeepTheBeat {
+		// Never round backward before BeatCueIn into a no-beat phase.
+		nearestBeat = math.Ceil((baseStartSec-inOffset)/inBeatSec - 1e-6)
+	} else {
+		nearestBeat = math.Round((baseStartSec - inOffset) / inBeatSec)
+	}
 	if nearestBeat < 0 {
 		nearestBeat = 0
 	}
@@ -390,7 +398,8 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		bars = 4
 	}
 	avgBPM := 0.5 * (outBPM + inBPM)
-	transSec := float64(bars*4) * (60.0 / avgBPM)
+	plannedTransSec := float64(bars*4) * (60.0 / avgBPM)
+	transSec := plannedTransSec
 
 	// Clamp transition duration to remaining audio on outgoing deck so we never run dry mid-fade.
 	outRemainSec := float64(outDeck.buffer.NumFrames()-int(outDeck.pos)) / float64(outDeck.buffer.SampleRate)
@@ -402,12 +411,19 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		transSec = math.Max(2.0, inRemainSec-1.0)
 	}
 
+	// If transition was shortened (e.g. late Mix Now), keep mashup beat-swap inside safe bounds.
+	if plan.Strategy == dj.StrategyMashup && transSec < plannedTransSec*0.85 {
+		if plan.BeatSwapProgress > 0.70 || plan.BeatSwapProgress <= 0 {
+			plan.BeatSwapProgress = 0.60
+		}
+	}
+
 	inDeck.eqFilter.Reset()
 	inDeck.pos = inDeck.buffer.FrameForDuration(time.Duration(alignedStartSec * float64(time.Second)))
 	inDeck.playing = true
 	inDeck.tempoRatio = outBPM / inBPM
 	inDeck.volume = 1.0
-	outEQ, inEQ := ComputeBassSwapEQ(0)
+	outEQ, inEQ := ComputeTransitionEQ(plan.Strategy, 0, plan.BeatSwapProgress)
 	outDeck.eq = outEQ
 	inDeck.eq = inEQ
 
@@ -532,7 +548,7 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 				outDeck.tempoRatio = currentBPM / tr.outNaturalBPM
 				inDeck.tempoRatio = currentBPM / tr.inNaturalBPM
 
-				outEQ, inEQ := ComputeBassSwapEQ(prog)
+				outEQ, inEQ := ComputeTransitionEQ(tr.plan.Strategy, prog, tr.plan.BeatSwapProgress)
 				outDeck.eq = outEQ
 				inDeck.eq = inEQ
 

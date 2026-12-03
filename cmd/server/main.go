@@ -41,6 +41,7 @@ func main() {
 		tlsKey        = flag.String("tls-key", envOrDefault("RAKDAN_TLS_KEY", "AUTODJ_TLS_KEY", "tls.key"), "TLS private key path when -tls is enabled")
 		authUser      = flag.String("auth-user", envOrDefault("RAKDAN_AUTH_USER", "AUTODJ_AUTH_USER", ""), "Optional HTTP Basic Auth username to protect the Web Remote UI")
 		authPass      = flag.String("auth-pass", envOrDefault("RAKDAN_AUTH_PASS", "AUTODJ_AUTH_PASS", ""), "Optional HTTP Basic Auth password to protect the Web Remote UI")
+		cueStrategy   = flag.String("strategy", envOrDefault("RAKDAN_STRATEGY", "AUTODJ_STRATEGY", "conservative"), "Auto cue-in/out & mix strategy: 'conservative', 'keep_the_beat', or 'mashup'")
 	)
 	flag.Parse()
 
@@ -111,6 +112,7 @@ func main() {
 	mixerAdapter := audio.NewMixerAdapter(ctx, mixer)
 	analysisAdapter := audio.NewAnalysisAdapter(worker)
 	controller := dj.NewController(mixerAdapter, analysisAdapter, spotifyMgr)
+	controller.SetStrategy(dj.ParseCueStrategy(*cueStrategy))
 	preferLocalSource := *localAudioDir != "" || *librespotPipe != "" || *alsaLoopback != ""
 	controller.SetSpotifyPlayer(spotifyMgr, preferLocalSource)
 	controller.SetSystemVolumeProvider(sysVol)

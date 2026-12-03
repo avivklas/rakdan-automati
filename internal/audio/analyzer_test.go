@@ -236,3 +236,265 @@ func TestAudioMixerMasterVolumeAndMute(t *testing.T) {
 		t.Fatalf("expected silent muted telemetry with preserved volume=1.0, got %+v", tel)
 	}
 }
+
+// synthesizeVocalIntroTrack creates a track with a LOUD beatless vocal/melody intro (no kick/drums),
+// a full 4-on-the-floor beat drop section, and a LOUD beatless vocal/melody outro.
+func synthesizeVocalIntroTrack(bpm, vocalIntroSec, dropSec, vocalOutroSec float64, sampleRate int) *Buffer {
+	totalSec := vocalIntroSec + dropSec + vocalOutroSec
+	totalFrames := int(math.Round(totalSec * float64(sampleRate)))
+	buf := NewBuffer(sampleRate, 2, totalFrames)
+	sr := float64(sampleRate)
+	beatSec := 60.0 / bpm
+	dropEnd := vocalIntroSec + dropSec
+
+	// Vocal-range harmonic cluster (440 Hz, 554 Hz, 659 Hz, 880 Hz, 1320 Hz).
+	melFreqs := [5]float64{440.0, 554.37, 659.25, 880.0, 1318.5}
+
+	for i := 0; i < totalFrames; i++ {
+		t := float64(i) / sr
+		beatPos := t / beatSec
+		beatFrac := beatPos - math.Floor(beatPos)
+		tInBeat := beatFrac * beatSec
+
+		// Strong vocal/melody present throughout the entire track (including intro and outro!).
+		vibPhase := 0.6 * math.Sin(2.0*math.Pi*5.5*t)
+		var mel float64
+		for idx, f := range melFreqs {
+			w := 0.28 / float64(idx+1)
+			mel += math.Sin(2.0*math.Pi*f*t+vibPhase) * w
+		}
+		// Gentle phrasing swell on vocal/melody without low-end kick transients.
+		mel *= 0.85 + 0.15*math.Sin(2.0*math.Pi*0.5*t)
+
+		var kick, bass float64
+		if t >= vocalIntroSec && t < dropEnd {
+			// Punchy 4-on-the-floor kick + sub-bass ONLY in the beat drop section.
+			if tInBeat < 0.18 {
+				env := math.Exp(-tInBeat * 22.0)
+				phase := 2.0 * math.Pi * (48.0*tInBeat + (110.0/38.0)*(1.0-math.Exp(-38.0*tInBeat)))
+				kick = math.Sin(phase) * env * 0.72
+			}
+			sidechain := math.Min(1.0, tInBeat/0.09)
+			bass = math.Sin(2.0*math.Pi*55.0*t) * sidechain * 0.30
+		}
+
+		// Keep vocal/melody loud (~80% of peak RMS) so energy-only conservative cue-in triggers early.
+		s := float32(math.Tanh((mel*1.35 + kick + bass) * 0.65))
+		buf.Samples[i*2] = s
+		buf.Samples[i*2+1] = s
+	}
+	return buf
+}
+
+func TestAnalyzerKeepTheBeatSkipsLoudVocalNoBeatIntroAndOutro(t *testing.T) {
+	analyzer := NewAnalyzer()
+	buf := synthesizeVocalIntroTrack(124.0, 14.0, 24.0, 12.0, DefaultSampleRate)
+	meta := analyzer.Analyze(dj.PlaylistTrack{ID: "vocal-1", Title: "Vocal Intro Club"}, buf)
+
+	if !meta.HasBeat {
+		t.Fatalf("expected HasBeat=true for track with 24s beat drop")
+	}
+	if len(meta.BeatCurve) == 0 || len(meta.MelodyCurve) == 0 {
+		t.Fatalf("expected non-empty BeatCurve and MelodyCurve")
+	}
+
+	// Conservative (energy-only) cues early because the vocal intro is loud.
+	if meta.OptimalCueIn > 6*time.Second {
+		t.Errorf("expected conservative OptimalCueIn to cue early on loud vocal intro, got %v", meta.OptimalCueIn)
+	}
+
+	// Keep-the-beat MUST skip the 14s beatless vocal intro and start where the beat starts.
+	if meta.BeatCueIn < 13*time.Second || meta.BeatCueIn > 15500*time.Millisecond {
+		t.Errorf("BeatCueIn=%v should start right where beat starts (~14s), never in no-beat vocal intro", meta.BeatCueIn)
+	}
+
+	// Keep-the-beat MUST exit before the 12s beatless vocal outro starts at 38s.
+	if meta.BeatCueOut < 36*time.Second || meta.BeatCueOut > 40*time.Second {
+		t.Errorf("BeatCueOut=%v should exit around end of beat (~38s), before beatless vocal outro", meta.BeatCueOut)
+	}
+
+	// Mashup MelodyCueIn must detect the vocal intro leading into BeatCueIn.
+	if meta.MelodyCueIn > 3*time.Second {
+		t.Errorf("expected MelodyCueIn near start of vocal intro (<=3s), got %v", meta.MelodyCueIn)
+	}
+	if meta.BeatCueIn-meta.MelodyCueIn < 10*time.Second {
+		t.Errorf("expected >=10s vocal/melody lead-in before BeatCueIn, got BeatCueIn=%v MelodyCueIn=%v", meta.BeatCueIn, meta.MelodyCueIn)
+	}
+}
+
+func TestAnalyzerBeatStartsAtBuildAndAmbientFallback(t *testing.T) {
+	analyzer := NewAnalyzer()
+
+	// 1. Standard electronic track: 0-10s beatless pad, 10-14s kick build, 14-38s full drop, 38-48s outro.
+	spec := SynthTrackSpec{
+		ID: "club-1", Title: "Club Build", Artist: "DJ", BPM: 126, RootMIDI: 45, Minor: true,
+		DurationSec: 48, IntroSec: 10, BuildSec: 4, OutroSec: 10, EnergyLevel: 0.9,
+	}
+	clubBuf := SynthesizeElectronicTrack(spec, DefaultSampleRate)
+	clubMeta := analyzer.Analyze(dj.PlaylistTrack{ID: spec.ID, Title: spec.Title}, clubBuf)
+
+	if !clubMeta.HasBeat {
+		t.Fatalf("expected HasBeat=true on club track")
+	}
+	if clubMeta.BeatCueIn < 9*time.Second || clubMeta.BeatCueIn > 12*time.Second {
+		t.Errorf("expected BeatCueIn right where kick starts (~10s), got %v", clubMeta.BeatCueIn)
+	}
+	if clubMeta.BeatCueOut < 36*time.Second || clubMeta.BeatCueOut > 40*time.Second {
+		t.Errorf("expected BeatCueOut near end of drop (~38s), got %v", clubMeta.BeatCueOut)
+	}
+
+	// 2. Pure ambient pad track with ZERO beat -> graceful fallback.
+	ambBuf := synthesizeVocalIntroTrack(120.0, 20.0, 0.0, 10.0, DefaultSampleRate)
+	ambMeta := analyzer.Analyze(dj.PlaylistTrack{ID: "amb-1", Title: "Pure Ambient"}, ambBuf)
+	if ambMeta.HasBeat {
+		t.Errorf("expected HasBeat=false on pure beatless ambient/vocal track, got BeatCueIn=%v", ambMeta.BeatCueIn)
+	}
+	if ambMeta.CueInForStrategy(dj.StrategyKeepTheBeat) != ambMeta.OptimalCueIn {
+		t.Errorf("expected beatless track to fall back to OptimalCueIn (%v), got %v",
+			ambMeta.OptimalCueIn, ambMeta.CueInForStrategy(dj.StrategyKeepTheBeat))
+	}
+}
+
+func TestMashupEQCurveAndContinuity(t *testing.T) {
+	const swap = 0.65
+
+	// Endpoints must match unity/silence cleanly (zero pop).
+	out0, in0 := ComputeMashupEQ(0.0, swap)
+	if out0.Low != 1 || out0.Mid != 1 || out0.High != 1 || in0.Low != 0 || in0.Mid != 0 || in0.High != 0 {
+		t.Fatalf("unexpected Mashup EQ at p=0: out=%+v in=%+v", out0, in0)
+	}
+	out1, in1 := ComputeMashupEQ(1.0, swap)
+	if out1.Low != 0 || out1.Mid != 0 || out1.High != 0 || in1.Low != 1 || in1.Mid != 1 || in1.High != 1 {
+		t.Fatalf("unexpected Mashup EQ at p=1: out=%+v in=%+v", out1, in1)
+	}
+
+	// During mashup vocal overlay (before beat swap): outgoing holds full beat (Low=1) with carved mids,
+	// while incoming cuts bass completely (Low=0) and brings voice/melody (Mid) prominently on top.
+	outMash, inMash := ComputeMashupEQ(0.45, swap)
+	if outMash.Low < 0.99 {
+		t.Errorf("expected outgoing beat (Low) full during mashup phase, got %+v", outMash)
+	}
+	if outMash.Mid > 0.55 {
+		t.Errorf("expected outgoing Mid carved for vocal headroom during mashup, got %+v", outMash)
+	}
+	if inMash.Low != 0 {
+		t.Errorf("expected incoming bass strictly muted during mashup vocal phase, got %+v", inMash)
+	}
+	if inMash.Mid < 0.95 {
+		t.Errorf("expected incoming voice/melody (Mid) prominent during mashup phase, got %+v", inMash)
+	}
+
+	// At beatSwapProgress: balanced beat crossover.
+	outSwap, inSwap := ComputeMashupEQ(swap, swap)
+	if math.Abs(outSwap.Low-inSwap.Low) > 0.05 {
+		t.Errorf("expected balanced beat swap at progress=%.2f, got out=%+v in=%+v", swap, outSwap, inSwap)
+	}
+
+	// After beat swap: incoming holds full beat & unity while outgoing bass is gone.
+	outPost, inPost := ComputeMashupEQ(0.85, swap)
+	if outPost.Low != 0 || inPost.Low < 0.99 || inPost.Mid < 0.99 || inPost.High < 0.99 {
+		t.Errorf("expected incoming full unity and outgoing Low=0 after beat swap, got out=%+v in=%+v", outPost, inPost)
+	}
+
+	// Verify C0 continuity across 1000 steps (no sudden jumps or clicks).
+	prevOut, prevIn := ComputeMashupEQ(0, swap)
+	for i := 1; i <= 1000; i++ {
+		p := float64(i) / 1000.0
+		curOut, curIn := ComputeMashupEQ(p, swap)
+		for _, d := range []float64{
+			math.Abs(curOut.Low - prevOut.Low),
+			math.Abs(curOut.Mid - prevOut.Mid),
+			math.Abs(curOut.High - prevOut.High),
+			math.Abs(curIn.Low - prevIn.Low),
+			math.Abs(curIn.Mid - prevIn.Mid),
+			math.Abs(curIn.High - prevIn.High),
+		} {
+			if d > 0.03 {
+				t.Fatalf("discontinuity in Mashup EQ at p=%.3f (delta=%.4f): prevOut=%+v curOut=%+v prevIn=%+v curIn=%+v",
+					p, d, prevOut, curOut, prevIn, curIn)
+			}
+		}
+		prevOut, prevIn = curOut, curIn
+	}
+}
+
+func TestAudioMixerMashupAndKeepTheBeatTransitions(t *testing.T) {
+	analyzer := NewAnalyzer()
+
+	// Track A: driving club beat; Track B: loud 12s vocal intro followed by beat drop.
+	bufA := SynthesizeElectronicTrack(SynthTrackSpec{
+		ID: "track-a", Title: "Beat Driver", BPM: 124, RootMIDI: 45, Minor: true,
+		DurationSec: 44, IntroSec: 4, BuildSec: 2, OutroSec: 6, EnergyLevel: 0.9,
+	}, DefaultSampleRate)
+	bufB := synthesizeVocalIntroTrack(124.0, 12.0, 24.0, 8.0, DefaultSampleRate)
+
+	metaA := analyzer.Analyze(dj.PlaylistTrack{ID: "track-a", Title: "Beat Driver"}, bufA)
+	metaB := analyzer.Analyze(dj.PlaylistTrack{ID: "track-b", Title: "Vocal Anthem"}, bufB)
+
+	// 1. Test Mashup transition: outgoing keeps beat (Low=1) while incoming overlays melody (Low=0, Mid>0.8),
+	// then beats swap cleanly and transition completes.
+	t.Run("Mashup", func(t *testing.T) {
+		mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
+		mixer.LoadDeck(dj.DeckA, metaA, bufA, metaA.CueInForStrategy(dj.StrategyMashup), true)
+		mixer.LoadDeck(dj.DeckB, metaB, bufB, metaB.CueInForStrategy(dj.StrategyMashup), false)
+
+		plan := dj.BuildMixPlanWithStrategy(dj.DeckA, metaA, metaB, dj.StrategyMashup)
+		plan.TriggerTime = metaA.CueInForStrategy(dj.StrategyMashup) + 500*time.Millisecond
+		plan.TransitionBars = 4 // keep test fast (~7.7s of audio)
+		plan.BeatSwapProgress = 0.65
+		mixer.ArmMixPlan(&plan)
+
+		sawVocalOverlay := false
+		sawBeatPhasedIn := false
+		sawCompleted := false
+
+		maxBlocks := (14 * DefaultSampleRate) / mixerBlockFrames
+		for i := 0; i < maxBlocks; i++ {
+			mixer.RenderBlock(mixerBlockFrames)
+			tel := mixer.Telemetry()
+			if tel.State == dj.StateMixing {
+				if tel.MixProgress >= 0.30 && tel.MixProgress <= 0.50 {
+					if tel.DeckA.EQ.Low >= 0.99 && tel.DeckB.EQ.Low == 0 && tel.DeckB.EQ.Mid >= 0.85 && tel.DeckA.EQ.Mid <= 0.70 {
+						sawVocalOverlay = true
+					}
+				}
+				if tel.MixProgress >= 0.80 {
+					if tel.DeckA.EQ.Low == 0 && tel.DeckB.EQ.Low >= 0.99 {
+						sawBeatPhasedIn = true
+					}
+				}
+			}
+			if sawVocalOverlay && tel.State == dj.StatePlaying && tel.ActiveDeck == dj.DeckB {
+				sawCompleted = true
+				break
+			}
+		}
+
+		if !sawVocalOverlay {
+			t.Errorf("expected Mashup vocal overlay stage (DeckA Low=1/Mid ducked, DeckB Low=0/Mid>=0.85)")
+		}
+		if !sawBeatPhasedIn {
+			t.Errorf("expected Mashup beat phase-in stage (DeckA Low=0, DeckB Low=1)")
+		}
+		if !sawCompleted {
+			t.Fatalf("expected Mashup transition to complete and activate Deck B")
+		}
+	})
+
+	// 2. Test Keep-the-Beat transition & skip: Deck B must never start before BeatCueIn.
+	t.Run("KeepTheBeat", func(t *testing.T) {
+		mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
+		mixer.LoadDeck(dj.DeckA, metaA, bufA, metaA.CueInForStrategy(dj.StrategyKeepTheBeat), true)
+		mixer.LoadDeck(dj.DeckB, metaB, bufB, metaB.CueInForStrategy(dj.StrategyKeepTheBeat), false)
+
+		// Verify ForceSwapToStandby (Skip) lands on BeatCueIn (~12s), NOT conservative OptimalCueIn (~0-2s).
+		newDeck, _, _, ok := mixer.ForceSwapToStandby()
+		if !ok || newDeck != dj.DeckB {
+			t.Fatalf("ForceSwapToStandby failed: ok=%v deck=%s", ok, newDeck)
+		}
+		tel := mixer.Telemetry()
+		if tel.DeckB.Position < metaB.BeatCueIn-50*time.Millisecond {
+			t.Fatalf("KeepTheBeat skip landed at %v before BeatCueIn %v (no-beat phase!)", tel.DeckB.Position, metaB.BeatCueIn)
+		}
+	})
+}

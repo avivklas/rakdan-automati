@@ -1,6 +1,30 @@
 package dj
 
-import "time"
+import (
+	"strings"
+	"time"
+)
+
+// CueStrategy determines how auto cue-in, cue-out, and transition phasing behave.
+type CueStrategy string
+
+const (
+	StrategyConservative CueStrategy = "conservative"
+	StrategyKeepTheBeat  CueStrategy = "keep_the_beat"
+	StrategyMashup       CueStrategy = "mashup"
+)
+
+// ParseCueStrategy normalizes a string into a valid CueStrategy.
+func ParseCueStrategy(s string) CueStrategy {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case string(StrategyKeepTheBeat), "keep-the-beat", "beat":
+		return StrategyKeepTheBeat
+	case string(StrategyMashup):
+		return StrategyMashup
+	default:
+		return StrategyConservative
+	}
+}
 
 // TrackMetadata holds the analyzed musical properties of a track.
 type TrackMetadata struct {
@@ -10,15 +34,50 @@ type TrackMetadata struct {
 	Artist          string         `json:"artist"`
 	Duration        time.Duration  `json:"duration"`
 	BPM             float64        `json:"bpm"`
-	Key             string         `json:"key"`            // e.g., "8A" (Camelot)
-	EnergyCurve     []float64      `json:"energy_curve"`   // Normalized 0.0 - 1.0 over time windows
+	Key             string         `json:"key"`                    // e.g., "8A" (Camelot)
+	EnergyCurve     []float64      `json:"energy_curve"`           // Normalized 0.0 - 1.0 over time windows
+	BeatCurve       []float64      `json:"beat_curve,omitempty"`   // Normalized 0.0 - 1.0 rhythmic beat/kick presence
+	MelodyCurve     []float64      `json:"melody_curve,omitempty"` // Normalized 0.0 - 1.0 vocal/melody mid-band presence
 	Segments        []AudioSegment `json:"segments"`
-	OptimalCueIn    time.Duration  `json:"optimal_cue_in"`  // First high-energy downbeat
-	OptimalCueOut   time.Duration  `json:"optimal_cue_out"` // Best exit point before outro drop-off
+	OptimalCueIn    time.Duration  `json:"optimal_cue_in"`          // First high-energy downbeat (conservative)
+	OptimalCueOut   time.Duration  `json:"optimal_cue_out"`         // Best exit point before outro drop-off (conservative)
+	BeatCueIn       time.Duration  `json:"beat_cue_in,omitempty"`   // First sustained beat downbeat (never no-beat)
+	BeatCueOut      time.Duration  `json:"beat_cue_out,omitempty"`  // Last sustained beat exit before beat drops out
+	MelodyCueIn     time.Duration  `json:"melody_cue_in,omitempty"` // Earliest vocal/melodic lead-in before BeatCueIn
+	HasBeat         bool           `json:"has_beat,omitempty"`      // True when sustained rhythmic beat was detected
 	FirstBeatOffset time.Duration  `json:"first_beat_offset,omitempty"`
 	AvgEnergy       float64        `json:"avg_energy,omitempty"`
 	PeakRMS         float64        `json:"peak_rms,omitempty"`
 	Analyzed        bool           `json:"analyzed"`
+}
+
+// CueInForStrategy returns the standalone cue-in point for the requested CueStrategy.
+// For standalone starts/skips, both keep_the_beat and mashup land on BeatCueIn when a
+// beat is detected so playback never starts in a beatless phase; during mashup transitions,
+// BuildMixPlanWithStrategy computes the melodic lead-in IncomingStart.
+func (m TrackMetadata) CueInForStrategy(strategy CueStrategy) time.Duration {
+	switch strategy {
+	case StrategyKeepTheBeat, StrategyMashup:
+		if m.HasBeat || m.BeatCueIn > 0 {
+			return m.BeatCueIn
+		}
+		return m.OptimalCueIn
+	default:
+		return m.OptimalCueIn
+	}
+}
+
+// CueOutForStrategy returns the optimal exit timestamp for the requested CueStrategy.
+func (m TrackMetadata) CueOutForStrategy(strategy CueStrategy) time.Duration {
+	switch strategy {
+	case StrategyKeepTheBeat, StrategyMashup:
+		if (m.HasBeat || m.BeatCueOut > 0) && m.BeatCueOut > 0 {
+			return m.BeatCueOut
+		}
+		return m.OptimalCueOut
+	default:
+		return m.OptimalCueOut
+	}
 }
 
 // AudioSegment represents a structural section of a track (Intro, Build, Drop, Outro).
@@ -32,14 +91,16 @@ type AudioSegment struct {
 
 // MixPlan defines the exact execution parameters for transitioning from Deck A to Deck B.
 type MixPlan struct {
-	OutgoingTrackID string        `json:"outgoing_track_id"`
-	IncomingTrackID string        `json:"incoming_track_id"`
-	OutgoingDeck    DeckID        `json:"outgoing_deck,omitempty"`
-	IncomingDeck    DeckID        `json:"incoming_deck,omitempty"`
-	TriggerTime     time.Duration `json:"trigger_time"`    // Timestamp in outgoing track to start mix
-	IncomingStart   time.Duration `json:"incoming_start"`  // Cue-in timestamp in incoming track (skips quiet intros)
-	TargetBPM       float64       `json:"target_bpm"`      // Aligned tempo during transition
-	TransitionBars  int           `json:"transition_bars"` // e.g., 8 or 16 bars (32 or 64 beats)
+	OutgoingTrackID  string        `json:"outgoing_track_id"`
+	IncomingTrackID  string        `json:"incoming_track_id"`
+	OutgoingDeck     DeckID        `json:"outgoing_deck,omitempty"`
+	IncomingDeck     DeckID        `json:"incoming_deck,omitempty"`
+	Strategy         CueStrategy   `json:"strategy,omitempty"`
+	TriggerTime      time.Duration `json:"trigger_time"`                 // Timestamp in outgoing track to start mix
+	IncomingStart    time.Duration `json:"incoming_start"`               // Cue-in timestamp in incoming track
+	TargetBPM        float64       `json:"target_bpm"`                   // Aligned tempo during transition
+	TransitionBars   int           `json:"transition_bars"`              // e.g., 4, 8, or 12 bars
+	BeatSwapProgress float64       `json:"beat_swap_progress,omitempty"` // 0..1 progress where incoming beat phases in
 }
 
 // PlaybackMode determines how the playlist is traversed.
@@ -204,6 +265,7 @@ type TelemetrySnapshot struct {
 	Crossfader       float64            `json:"crossfader"` // 0.0 = full Deck A, 1.0 = full Deck B
 	MixProgress      float64            `json:"mix_progress"`
 	PlaybackMode     PlaybackMode       `json:"playback_mode"`
+	CueStrategy      CueStrategy        `json:"cue_strategy"`
 	PlaylistName     string             `json:"playlist_name"`
 	PlaylistURI      string             `json:"playlist_uri"`
 	DeckA            DeckSnapshot       `json:"deck_a"`
@@ -228,6 +290,7 @@ const (
 	CmdMixNow       CommandType = "mix_now"
 	CmdLoadPlaylist CommandType = "load_playlist"
 	CmdSetMode      CommandType = "set_mode"
+	CmdSetStrategy  CommandType = "set_strategy"
 	CmdSetVolume    CommandType = "set_volume"
 	CmdStop         CommandType = "stop"
 	CmdSelectDevice CommandType = "select_device"
@@ -242,6 +305,7 @@ type Command struct {
 	PlaylistURI  string
 	Tracks       []PlaylistTrack
 	Mode         PlaybackMode
+	Strategy     CueStrategy
 	Volume       *float64
 	Muted        *bool
 	DeviceID     string

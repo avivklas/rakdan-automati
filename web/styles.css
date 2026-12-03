@@ -829,6 +829,83 @@ body {
   background: #14171c;
 }
 
+/* Auto Cue & Mix Strategy Selector */
+.strategy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  flex-wrap: wrap;
+}
+
+.strategy-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 180px;
+  flex: 1 1 240px;
+}
+
+.strategy-label {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.strategy-desc {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.strategy-selector {
+  display: inline-flex;
+  background: var(--bg-surface, #14171d);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 3px;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.strategy-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 6px 11px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.strategy-btn:hover {
+  color: var(--text-primary);
+}
+
+.strategy-btn.active {
+  background: #272d36;
+  color: var(--text-primary);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.strategy-btn[data-strategy="keep_the_beat"].active {
+  background: rgba(56, 178, 114, 0.18);
+  border-color: rgba(56, 178, 114, 0.44);
+  color: #7ee3ad;
+}
+
+.strategy-btn[data-strategy="mashup"].active {
+  background: rgba(184, 125, 247, 0.18);
+  border-color: rgba(184, 125, 247, 0.45);
+  color: #d7b4ff;
+}
+
 /* Spotify Connect Speaker Selector Row */
 .speaker-row {
   display: flex;

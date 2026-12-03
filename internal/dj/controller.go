@@ -139,6 +139,7 @@ type Controller struct {
 	playlistName   string
 	playlistURI    string
 	mode           PlaybackMode
+	strategy       CueStrategy
 	queue          []PlaylistTrack
 	activeDeck     DeckID
 	activeIdx      int
@@ -187,6 +188,7 @@ func NewController(mixer MixerEngine, analyzer AnalysisScheduler, auth AuthStatu
 		rng:            rand.New(rand.NewSource(time.Now().UnixNano())),
 		backend:        BackendLocalMixer,
 		mode:           ModeSequential,
+		strategy:       StrategyConservative,
 		activeDeck:     DeckA,
 		activeIdx:      -1,
 		standbyIdx:     -1,
@@ -198,6 +200,14 @@ func NewController(mixer MixerEngine, analyzer AnalysisScheduler, auth AuthStatu
 	}
 	c.lastSnapshot = c.buildSnapshot()
 	return c
+}
+
+// SetStrategy configures the initial auto cue-in/out & transition strategy before Run starts.
+func (c *Controller) SetStrategy(s CueStrategy) {
+	c.strategy = ParseCueStrategy(string(s))
+	c.subMu.Lock()
+	c.lastSnapshot = c.buildSnapshot()
+	c.subMu.Unlock()
 }
 
 // SetSpotifyPlayer attaches a Spotify Connect Player implementation for real full-length
@@ -717,6 +727,9 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 		if cmd.Mode != "" {
 			c.mode = ParsePlaybackMode(string(cmd.Mode))
 		}
+		if cmd.Strategy != "" {
+			c.strategy = ParseCueStrategy(string(cmd.Strategy))
+		}
 		c.queue = make([]PlaylistTrack, len(cmd.Tracks))
 		copy(c.queue, cmd.Tracks)
 		normPlaylistURI := normalizeSpotifyContextURI(cmd.PlaylistURI)
@@ -926,6 +939,27 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 		// If no mix is running and standby isn't yet prepared, schedule next using new mode.
 		if c.standbyTrack == nil && c.inflightIdx < 0 && c.activeIdx >= 0 {
 			c.scheduleNextStandby()
+		}
+		return nil
+
+	case CmdSetStrategy:
+		c.strategy = ParseCueStrategy(string(cmd.Strategy))
+		c.statusMessage = strategyStatusLabel(c.strategy)
+		if c.backend == BackendLocalMixer && c.activeMeta != nil && c.standbyTrack != nil {
+			mt := c.mixer.Telemetry()
+			if mt.State != StateMixing {
+				standbyDeck := c.activeDeck.Other()
+				cueIn := c.standbyTrack.meta.CueInForStrategy(c.strategy)
+				c.mixer.LoadDeck(standbyDeck, c.standbyTrack.meta, c.standbyTrack.pcm, cueIn, false)
+				plan := BuildMixPlanWithStrategy(c.activeDeck, *c.activeMeta, c.standbyTrack.meta, c.strategy)
+				c.mixer.ArmMixPlan(&plan)
+				c.statusMessage = fmt.Sprintf(
+					"%s · Re-armed %s -> %s @ %s (%d bars)",
+					strategyShortName(c.strategy),
+					c.activeMeta.Title, c.standbyTrack.meta.Title,
+					plan.TriggerTime.Round(time.Second), plan.TransitionBars,
+				)
+			}
 		}
 		return nil
 
@@ -1208,10 +1242,11 @@ func (c *Controller) handleAnalysisResult(res AnalyzedTrack) {
 		c.activeMeta = &mCopy
 		c.queue[idx].Played = true
 
-		c.mixer.LoadDeck(targetDeck, res.Meta, res.PCM, res.Meta.OptimalCueIn, true)
+		cueIn := res.Meta.CueInForStrategy(c.strategy)
+		c.mixer.LoadDeck(targetDeck, res.Meta, res.PCM, cueIn, true)
 		c.statusMessage = fmt.Sprintf(
-			"Deck %s live: %s (%.1f BPM, %s) — Cue-In %s",
-			targetDeck, res.Meta.Title, res.Meta.BPM, res.Meta.Key, res.Meta.OptimalCueIn.Round(time.Second),
+			"Deck %s live: %s (%.1f BPM, %s) — Cue-In %s (%s)",
+			targetDeck, res.Meta.Title, res.Meta.BPM, res.Meta.Key, cueIn.Round(time.Second), strategyShortName(c.strategy),
 		)
 
 		// Immediately pre-fetch & analyze the next track for the standby deck!
@@ -1226,15 +1261,38 @@ func (c *Controller) handleAnalysisResult(res AnalyzedTrack) {
 		meta:     res.Meta,
 		pcm:      res.PCM,
 	}
-	c.mixer.LoadDeck(targetDeck, res.Meta, res.PCM, res.Meta.OptimalCueIn, false)
+	standbyCueIn := res.Meta.CueInForStrategy(c.strategy)
+	c.mixer.LoadDeck(targetDeck, res.Meta, res.PCM, standbyCueIn, false)
 
-	plan := BuildMixPlan(c.activeDeck, *c.activeMeta, res.Meta)
+	plan := BuildMixPlanWithStrategy(c.activeDeck, *c.activeMeta, res.Meta, c.strategy)
 	c.mixer.ArmMixPlan(&plan)
 	c.statusMessage = fmt.Sprintf(
-		"MixPlan armed: %s -> %s at %s (%d bars, %.1f BPM)",
-		c.activeMeta.Title, res.Meta.Title,
+		"MixPlan armed (%s): %s -> %s at %s (%d bars, %.1f BPM)",
+		strategyShortName(c.strategy), c.activeMeta.Title, res.Meta.Title,
 		plan.TriggerTime.Round(time.Second), plan.TransitionBars, plan.TargetBPM,
 	)
+}
+
+func strategyShortName(s CueStrategy) string {
+	switch s {
+	case StrategyKeepTheBeat:
+		return "Keep the Beat"
+	case StrategyMashup:
+		return "Mashup"
+	default:
+		return "Conservative"
+	}
+}
+
+func strategyStatusLabel(s CueStrategy) string {
+	switch s {
+	case StrategyKeepTheBeat:
+		return "Cue strategy: Keep the Beat — always starting where beat starts"
+	case StrategyMashup:
+		return "Cue strategy: Mashup — outgoing beat + incoming voice/melody with phased beat drop"
+	default:
+		return "Cue strategy: Conservative — classic energy-based cue-in/out"
+	}
 }
 
 func (c *Controller) scheduleNextStandby() {
@@ -1269,7 +1327,11 @@ func (c *Controller) handleEngineEvent(ev EngineEvent) {
 	}
 	switch ev.Type {
 	case EngineEventMixStarted:
-		c.statusMessage = fmt.Sprintf("Beatmatched EQ transition in progress -> Deck %s", c.activeDeck.Other())
+		if c.strategy == StrategyMashup {
+			c.statusMessage = fmt.Sprintf("Mashup phasing in progress -> Deck %s (layering voice/melody over beat)", c.activeDeck.Other())
+		} else {
+			c.statusMessage = fmt.Sprintf("Beatmatched EQ transition in progress -> Deck %s", c.activeDeck.Other())
+		}
 
 	case EngineEventMixCompleted:
 		c.promoteStandby(ev.ActiveDeck, ev.IncomingTrackID)
@@ -1429,6 +1491,7 @@ func (c *Controller) buildSnapshot() TelemetrySnapshot {
 			Crossfader:       0.0,
 			MixProgress:      0.0,
 			PlaybackMode:     c.mode,
+			CueStrategy:      c.strategy,
 			PlaylistName:     c.playlistName,
 			PlaylistURI:      c.playlistURI,
 			DeckA: DeckSnapshot{
@@ -1471,6 +1534,7 @@ func (c *Controller) buildSnapshot() TelemetrySnapshot {
 		Crossfader:       mt.Crossfader,
 		MixProgress:      mt.MixProgress,
 		PlaybackMode:     c.mode,
+		CueStrategy:      c.strategy,
 		PlaylistName:     c.playlistName,
 		PlaylistURI:      c.playlistURI,
 		DeckA:            mt.DeckA,

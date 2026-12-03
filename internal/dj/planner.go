@@ -9,8 +9,19 @@ import (
 	"time"
 )
 
-// BuildMixPlan computes a beatmatched, high-energy transition plan from outgoing to incoming track.
+// BuildMixPlan computes a beatmatched, high-energy transition plan using the conservative strategy.
 func BuildMixPlan(outDeck DeckID, outgoing, incoming TrackMetadata) MixPlan {
+	return BuildMixPlanWithStrategy(outDeck, outgoing, incoming, StrategyConservative)
+}
+
+// BuildMixPlanWithStrategy computes a beatmatched transition plan tailored to the selected CueStrategy:
+//   - StrategyConservative: classic energy-threshold cue-in/out & midpoint bass swap.
+//   - StrategyKeepTheBeat: always cues in/out on sustained rhythmic beat sections (never no-beat phases).
+//   - StrategyMashup: keeps outgoing track's beat while layering incoming track's voice/melody,
+//     aligning incoming BeatCueIn to BeatSwapProgress to phase the beat in at the right section.
+func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, strategy CueStrategy) MixPlan {
+	strategy = ParseCueStrategy(string(strategy))
+
 	outBPM := outgoing.BPM
 	if outBPM <= 0 {
 		outBPM = 124.0
@@ -19,29 +30,56 @@ func BuildMixPlan(outDeck DeckID, outgoing, incoming TrackMetadata) MixPlan {
 	if inBPM <= 0 {
 		inBPM = outBPM
 	}
-
-	// Use 8 bars (32 beats) on full-length club tracks, 4 bars (16 beats) on shorter tracks.
-	bars := 4
-	if outgoing.Duration >= 90*time.Second && incoming.Duration >= 90*time.Second {
-		bars = 8
-	}
-
 	avgBPM := 0.5 * (outBPM + inBPM)
-	transDur := time.Duration(float64(bars*4) * (60.0 / avgBPM) * float64(time.Second))
+	inBeatSec := 60.0 / inBPM
 
-	exitPoint := outgoing.OptimalCueOut
+	outStart := outgoing.CueInForStrategy(strategy)
+	exitPoint := outgoing.CueOutForStrategy(strategy)
 	if exitPoint <= 0 || exitPoint > outgoing.Duration {
 		exitPoint = outgoing.Duration - 4*time.Second
 	}
 
-	// Trigger mix so the crossfade completes right as the outgoing track hits OptimalCueOut.
+	// Select transition phrase length based on strategy and track durations.
+	bars := 4
+	switch strategy {
+	case StrategyMashup:
+		if outgoing.Duration >= 90*time.Second && incoming.Duration >= 90*time.Second {
+			bars = 12
+		} else {
+			bars = 8
+		}
+		// Ensure the mashup transition fits comfortably inside the outgoing track's beat window.
+		playable := exitPoint - outStart - 6*time.Second
+		for bars > 4 {
+			candDur := time.Duration(float64(bars*4) * (60.0 / avgBPM) * float64(time.Second))
+			if candDur <= playable {
+				break
+			}
+			if bars > 8 {
+				bars = 8
+			} else if bars > 6 {
+				bars = 6
+			} else {
+				bars = 4
+			}
+		}
+	default:
+		// Use 8 bars (32 beats) on full-length club tracks, 4 bars (16 beats) on shorter tracks.
+		if outgoing.Duration >= 90*time.Second && incoming.Duration >= 90*time.Second {
+			bars = 8
+		}
+	}
+
+	transDur := time.Duration(float64(bars*4) * (60.0 / avgBPM) * float64(time.Second))
+
+	// Trigger mix so the crossfade completes right as the outgoing track hits exitPoint.
 	trigger := exitPoint - transDur
-	minTrigger := outgoing.OptimalCueIn + 6*time.Second
+	minTrigger := outStart + 6*time.Second
 	if trigger < minTrigger {
 		if outgoing.Duration > minTrigger+4*time.Second {
 			trigger = minTrigger
 		} else {
-			trigger = outgoing.OptimalCueIn + (outgoing.Duration-outgoing.OptimalCueIn)/2
+			trigger = outStart + (outgoing.Duration-outStart)/2
 		}
 	}
 
@@ -53,21 +91,90 @@ func BuildMixPlan(outDeck DeckID, outgoing, incoming TrackMetadata) MixPlan {
 			n = 0
 		}
 		snapped := outgoing.FirstBeatOffset + time.Duration(n)*beatDur
-		if snapped >= outgoing.OptimalCueIn && snapped < outgoing.Duration-2*time.Second {
+		if snapped >= outStart && snapped < outgoing.Duration-2*time.Second {
 			trigger = snapped
 		}
 	}
 
-	return MixPlan{
-		OutgoingTrackID: outgoing.ID,
-		IncomingTrackID: incoming.ID,
-		OutgoingDeck:    outDeck,
-		IncomingDeck:    outDeck.Other(),
-		TriggerTime:     trigger,
-		IncomingStart:   incoming.OptimalCueIn,
-		TargetBPM:       math.Round(outBPM*10) / 10,
-		TransitionBars:  bars,
+	// Determine incoming cue-in timestamp and beat-swap progress.
+	inStart := incoming.CueInForStrategy(strategy)
+	beatSwapProgress := 0.50
+
+	if strategy == StrategyMashup {
+		inBeatStart := incoming.CueInForStrategy(StrategyKeepTheBeat)
+		inStart = inBeatStart
+		beatSwapProgress = 0.65
+
+		if inBeatStart > incoming.MelodyCueIn {
+			availLeadSec := (inBeatStart - incoming.MelodyCueIn).Seconds()
+			rawLeadBeats := math.Round(availLeadSec / inBeatSec)
+			transBeats := float64(bars * 4)
+			maxLeadBeats := math.Floor(transBeats * 0.75)
+			if maxLeadBeats >= 4 {
+				maxLeadBeats = math.Floor(maxLeadBeats/4.0) * 4.0
+			}
+			if rawLeadBeats >= 2 && maxLeadBeats >= 2 {
+				leadBeats := math.Min(rawLeadBeats, maxLeadBeats)
+				if leadBeats >= 4 {
+					leadBeats = math.Floor(leadBeats/4.0) * 4.0
+				}
+				leadDur := time.Duration(leadBeats * inBeatSec * float64(time.Second))
+				candStart := inBeatStart - leadDur
+				if candStart < 0 {
+					candStart = 0
+				}
+				inStart = candStart
+				p := progressForBeatFraction(leadBeats/transBeats, outBPM, inBPM)
+				if p < 0.40 {
+					p = 0.40
+				} else if p > 0.80 {
+					p = 0.80
+				}
+				beatSwapProgress = math.Round(p*1000) / 1000
+			}
+		}
 	}
+
+	return MixPlan{
+		OutgoingTrackID:  outgoing.ID,
+		IncomingTrackID:  incoming.ID,
+		OutgoingDeck:     outDeck,
+		IncomingDeck:     outDeck.Other(),
+		Strategy:         strategy,
+		TriggerTime:      trigger,
+		IncomingStart:    inStart,
+		TargetBPM:        math.Round(outBPM*10) / 10,
+		TransitionBars:   bars,
+		BeatSwapProgress: beatSwapProgress,
+	}
+}
+
+// progressForBeatFraction solves for wall-clock transition progress p in [0, 1] at which
+// targetFrac of the transition's total beats have elapsed under a linear BPM ramp from outBPM to inBPM.
+func progressForBeatFraction(targetFrac, outBPM, inBPM float64) float64 {
+	if targetFrac <= 0 {
+		return 0
+	}
+	if targetFrac >= 1 {
+		return 1
+	}
+	d := inBPM - outBPM
+	avg := 0.5 * (outBPM + inBPM)
+	if math.Abs(d) < 1e-6 || avg <= 0 {
+		return targetFrac
+	}
+	disc := outBPM*outBPM + 2.0*d*targetFrac*avg
+	if disc < 0 {
+		return targetFrac
+	}
+	p := (-outBPM + math.Sqrt(disc)) / d
+	if p < 0 {
+		return 0
+	}
+	if p > 1 {
+		return 1
+	}
+	return p
 }
 
 // CamelotDistance returns the harmonic compatibility distance between two Camelot keys

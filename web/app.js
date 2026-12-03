@@ -4,6 +4,7 @@
   const $ = (id) => document.getElementById(id);
 
   let currentMode = "sequential";
+  let currentStrategy = "conservative";
   let lastSnapshot = null;
   let ws = null;
   let wsReconnectTimer = null;
@@ -21,6 +22,12 @@
   let volumeSendTimer = null;
   let currentMuted = false;
   let clientNoticeUntil = 0;
+
+  const STRATEGY_DESCRIPTIONS = {
+    conservative: "Classic energy-threshold cue-in/out & midpoint bass swap",
+    keep_the_beat: "Always start where the beat starts — never cue into a no-beat phase",
+    mashup: "Keep outgoing beat, mash incoming voice/melody over it, then phase the beat in",
+  };
 
   const DEFAULT_HTTPS_CALLBACK = "https://avivklas.github.io/rakdan-automati/callback.html";
 
@@ -100,8 +107,27 @@
     };
   }
 
+  function activeCuePoints(track, strategy) {
+    if (!track) return { cueIn: 0, cueOut: 0, inLabel: "CUE IN", outLabel: "CUE OUT" };
+    if (strategy === "keep_the_beat" || strategy === "mashup") {
+      const hasBeat = Boolean(track.has_beat || track.beat_cue_in > 0);
+      return {
+        cueIn: hasBeat ? (track.beat_cue_in || 0) : (track.optimal_cue_in || 0),
+        cueOut: (hasBeat && track.beat_cue_out > 0) ? track.beat_cue_out : (track.optimal_cue_out || 0),
+        inLabel: "BEAT IN",
+        outLabel: "BEAT OUT",
+      };
+    }
+    return {
+      cueIn: track.optimal_cue_in || 0,
+      cueOut: track.optimal_cue_out || 0,
+      inLabel: "CUE IN",
+      outLabel: "CUE OUT",
+    };
+  }
+
   // --- Waveform & Structural Energy Curve Renderer ---
-  function drawEnergyCanvas(canvas, deck, plan, accentHex) {
+  function drawEnergyCanvas(canvas, deck, plan, accentHex, strategy) {
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     const dpr = window.devicePixelRatio || 1;
@@ -151,8 +177,8 @@
     for (let i = 0; i < n; i++) {
       const val = Math.min(1, Math.max(0.05, curve[i]));
       const x = (i / n) * cssW;
-      const h = val * (cssH - 16);
-      const y = cssH - h - 4;
+      const h = val * (cssH - 18);
+      const y = cssH - h - 6;
       const barFrac = (i + 0.5) / n;
 
       if (val >= 0.7) {
@@ -171,9 +197,42 @@
     }
     ctx.globalAlpha = 1;
 
+    // Subtle Beat Presence Strip along bottom edge when beat_curve is available
+    if (Array.isArray(track.beat_curve) && track.beat_curve.length > 0) {
+      const bc = track.beat_curve;
+      const bn = bc.length;
+      const bw = cssW / bn;
+      for (let i = 0; i < bn; i++) {
+        if (bc[i] >= 0.30) {
+          ctx.fillStyle = "rgba(56, 178, 114, 0.72)";
+          ctx.fillRect((i / bn) * cssW, cssH - 3, Math.max(1, bw), 3);
+        }
+      }
+    }
+
+    const cues = activeCuePoints(track, strategy);
+
+    // Highlight mashup vocal/melody lead-in zone on incoming deck when active
+    const isIncomingMashup =
+      strategy === "mashup" &&
+      plan &&
+      plan.incoming_track_id === track.id &&
+      typeof plan.incoming_start === "number" &&
+      plan.incoming_start < cues.cueIn &&
+      durNs > 0;
+    if (isIncomingMashup) {
+      const x1 = Math.max(0, (plan.incoming_start / durNs) * cssW);
+      const x2 = Math.min(cssW, (cues.cueIn / durNs) * cssW);
+      if (x2 > x1 + 1) {
+        ctx.fillStyle = "rgba(184, 125, 247, 0.16)";
+        ctx.fillRect(x1, 0, x2 - x1, cssH - 4);
+      }
+    }
+
     // Marker Helper
-    const drawMarker = (timeNs, label, color) => {
-      if (!timeNs || durNs <= 0) return;
+    const drawMarker = (timeNs, label, color, yOffset = 10) => {
+      if (typeof timeNs !== "number" || timeNs < 0 || durNs <= 0) return;
+      if (timeNs === 0 && label !== "MASH IN" && label !== "BEAT IN") return;
       const mx = Math.min(cssW - 2, Math.max(2, (timeNs / durNs) * cssW));
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
@@ -184,14 +243,19 @@
 
       ctx.fillStyle = color;
       ctx.font = "600 9px monospace";
-      ctx.textAlign = mx > cssW - 44 ? "right" : "left";
-      ctx.fillText(label, mx > cssW - 44 ? mx - 3 : mx + 3, 10);
+      ctx.textAlign = mx > cssW - 48 ? "right" : "left";
+      ctx.fillText(label, mx > cssW - 48 ? mx - 3 : mx + 3, yOffset);
     };
 
-    drawMarker(track.optimal_cue_in, "CUE IN", "#38b272");
-    drawMarker(track.optimal_cue_out, "CUE OUT", "#dc5c57");
+    if (isIncomingMashup) {
+      drawMarker(plan.incoming_start, "MASH IN", "#b87df7", 10);
+      drawMarker(cues.cueIn, cues.inLabel, "#38b272", 21);
+    } else {
+      drawMarker(cues.cueIn, cues.inLabel, "#38b272", 10);
+    }
+    drawMarker(cues.cueOut, cues.outLabel, "#dc5c57", 10);
     if (plan && plan.outgoing_track_id === track.id && plan.trigger_time > 0) {
-      drawMarker(plan.trigger_time, "MIX", "#e2a93b");
+      drawMarker(plan.trigger_time, strategy === "mashup" ? "MASH" : "MIX", "#e2a93b", 21);
     }
 
     // Live Playhead
@@ -206,7 +270,7 @@
     ctx.restore();
   }
 
-  function renderDeck(prefix, deck, isActive, plan, accentHex, isSpotifyConnect) {
+  function renderDeck(prefix, deck, isActive, plan, accentHex, isSpotifyConnect, strategy) {
     const card = $(`deck-${prefix}-card`);
     card.classList.toggle("is-live", Boolean(deck.playing));
 
@@ -222,7 +286,7 @@
     } else if (deck.playing && isActive) {
       roleEl.textContent = "ON AIR";
     } else if (deck.playing) {
-      roleEl.textContent = "MIXING IN";
+      roleEl.textContent = strategy === "mashup" ? "MASHING IN" : "MIXING IN";
     } else if (deck.track) {
       roleEl.textContent = "CUED";
     } else {
@@ -250,10 +314,21 @@
       $(`deck-${prefix}-cues`).textContent = track
         ? (prefix === "a" ? "FULL SONG · SPOTIFY CONNECT" : "QUEUED NEXT · FULL SONG")
         : "SPOTIFY CONNECT";
+    } else if (track) {
+      const cues = activeCuePoints(track, strategy);
+      if (
+        strategy === "mashup" &&
+        plan &&
+        plan.incoming_track_id === track.id &&
+        typeof plan.incoming_start === "number" &&
+        plan.incoming_start < cues.cueIn
+      ) {
+        $(`deck-${prefix}-cues`).textContent = `MASH ${formatTime(plan.incoming_start)} · BEAT ${formatTime(cues.cueIn)} · OUT ${formatTime(cues.cueOut)}`;
+      } else {
+        $(`deck-${prefix}-cues`).textContent = `${cues.inLabel} ${formatTime(cues.cueIn)} · OUT ${formatTime(cues.cueOut)}`;
+      }
     } else {
-      $(`deck-${prefix}-cues`).textContent = track
-        ? `CUE IN ${formatTime(track.optimal_cue_in)} · OUT ${formatTime(track.optimal_cue_out)}`
-        : "CUE IN -- · OUT --";
+      $(`deck-${prefix}-cues`).textContent = "CUE IN -- · OUT --";
     }
 
     // 3-Band EQ Bars
@@ -266,7 +341,7 @@
     const vuPct = Math.min(100, Math.round((deck.live_rms || 0) * 260));
     $(`deck-${prefix}-vu`).style.width = `${vuPct}%`;
 
-    drawEnergyCanvas($(`canvas-deck-${prefix}`), deck, isSpotifyConnect ? null : plan, accentHex);
+    drawEnergyCanvas($(`canvas-deck-${prefix}`), deck, isSpotifyConnect ? null : plan, accentHex, strategy);
   }
 
   let lastQueueRenderKey = "";
@@ -452,9 +527,19 @@
       }
     }
 
+    const strategy = snap.cue_strategy || currentStrategy || "conservative";
+    currentStrategy = strategy;
+    document.querySelectorAll(".strategy-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.strategy === strategy);
+    });
+    const stratDescEl = $("strategy-desc");
+    if (stratDescEl) {
+      stratDescEl.textContent = STRATEGY_DESCRIPTIONS[strategy] || STRATEGY_DESCRIPTIONS.conservative;
+    }
+
     // Decks
-    renderDeck("a", snap.deck_a || {}, snap.active_deck === "A", snap.current_plan, "#e89b3c", isSpotifyConnect);
-    renderDeck("b", snap.deck_b || {}, snap.active_deck === "B", snap.current_plan, "#2fb4b8", isSpotifyConnect);
+    renderDeck("a", snap.deck_a || {}, snap.active_deck === "A", snap.current_plan, "#e89b3c", isSpotifyConnect, strategy);
+    renderDeck("b", snap.deck_b || {}, snap.active_deck === "B", snap.current_plan, "#2fb4b8", isSpotifyConnect, strategy);
 
     // Crossfader thumb (inset 18px on each side of rail)
     const xf = Math.min(1, Math.max(0, snap.crossfader || 0));
@@ -474,10 +559,29 @@
       const devName = snap.active_device_name || "Spotify Connect";
       $("mix-plan-summary").textContent = `FULL-LENGTH AUDIO ON ${devName.toUpperCase()}`;
     } else if (snap.state === "mixing" && plan) {
-      const pct = Math.round((snap.mix_progress || 0) * 100);
-      $("mix-plan-summary").textContent = `MIXING ${pct}% · ${plan.transition_bars} BARS · BASS SWAP @ 50%`;
+      const prog = snap.mix_progress || 0;
+      const pct = Math.round(prog * 100);
+      const planStrat = plan.strategy || strategy;
+      if (planStrat === "mashup") {
+        const swap = plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.65;
+        const swapPct = Math.round(swap * 100);
+        const phase = prog < swap - 0.08 ? "VOX OVER BEAT" : prog <= swap + 0.08 ? "PHASING BEAT" : "LOCKING IN";
+        $("mix-plan-summary").textContent = `MASHUP ${pct}% · ${phase} · BEAT SWAP @ ${swapPct}%`;
+      } else if (planStrat === "keep_the_beat") {
+        $("mix-plan-summary").textContent = `BEAT MIX ${pct}% · ${plan.transition_bars} BARS · BASS SWAP @ 50%`;
+      } else {
+        $("mix-plan-summary").textContent = `MIXING ${pct}% · ${plan.transition_bars} BARS · BASS SWAP @ 50%`;
+      }
     } else if (plan) {
-      $("mix-plan-summary").textContent = `ARMED MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
+      const planStrat = plan.strategy || strategy;
+      if (planStrat === "mashup") {
+        const swapPct = Math.round((plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.65) * 100);
+        $("mix-plan-summary").textContent = `ARMED MASHUP @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS · BEAT SWAP ${swapPct}%`;
+      } else if (planStrat === "keep_the_beat") {
+        $("mix-plan-summary").textContent = `ARMED BEAT MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
+      } else {
+        $("mix-plan-summary").textContent = `ARMED MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
+      }
     } else {
       $("mix-plan-summary").textContent = "No transition armed";
     }
@@ -932,7 +1036,7 @@
     showNotice(`Loading "${label}"...`, 4000);
     if (cardEl) cardEl.classList.add("is-loading");
     try {
-      const data = await postJSON("/api/playlist/load", { uri, mode: currentMode });
+      const data = await postJSON("/api/playlist/load", { uri, mode: currentMode, strategy: currentStrategy });
       const count = data.track_count || 0;
       const loadedName = data.playlist_name || label;
       if (data.playback_backend === "spotify_connect") {
@@ -1111,6 +1215,24 @@
       document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b === btn));
       try {
         await postJSON("/api/mode", { mode });
+      } catch (err) {
+        showNotice(err.message, 6000);
+      }
+    });
+  });
+
+  // Auto cue / mix strategy selector
+  document.querySelectorAll(".strategy-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const strategy = btn.dataset.strategy;
+      currentStrategy = strategy;
+      document.querySelectorAll(".strategy-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      const descEl = $("strategy-desc");
+      if (descEl) {
+        descEl.textContent = STRATEGY_DESCRIPTIONS[strategy] || STRATEGY_DESCRIPTIONS.conservative;
+      }
+      try {
+        await postJSON("/api/strategy", { strategy });
       } catch (err) {
         showNotice(err.message, 6000);
       }

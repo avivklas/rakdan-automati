@@ -75,3 +75,101 @@ func TestSelectNextTrackModes(t *testing.T) {
 		t.Errorf("ModeRandom returned invalid unplayed idx=%d", idx)
 	}
 }
+
+func TestParseCueStrategy(t *testing.T) {
+	cases := map[string]CueStrategy{
+		"":              StrategyConservative,
+		"conservative":  StrategyConservative,
+		"keep_the_beat": StrategyKeepTheBeat,
+		"keep-the-beat": StrategyKeepTheBeat,
+		"BEAT":          StrategyKeepTheBeat,
+		"mashup":        StrategyMashup,
+		"Mashup":        StrategyMashup,
+		"unknown":       StrategyConservative,
+	}
+	for in, want := range cases {
+		if got := ParseCueStrategy(in); got != want {
+			t.Errorf("ParseCueStrategy(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestBuildMixPlanWithStrategies(t *testing.T) {
+	// Outgoing track has a loud beatless vocal intro (0..12s) and loud beatless vocal outro (150..180s).
+	out := TrackMetadata{
+		ID:            "out-1",
+		BPM:           120.0,
+		Duration:      180 * time.Second,
+		OptimalCueIn:  2 * time.Second,
+		OptimalCueOut: 170 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    150 * time.Second,
+		MelodyCueIn:   0,
+		HasBeat:       true,
+	}
+	// Incoming track has a 12s vocal/melody intro (0..12s) before the beat kicks in at 12s.
+	in := TrackMetadata{
+		ID:            "in-1",
+		BPM:           120.0,
+		Duration:      180 * time.Second,
+		OptimalCueIn:  2 * time.Second,
+		OptimalCueOut: 168 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    152 * time.Second,
+		MelodyCueIn:   0,
+		HasBeat:       true,
+	}
+
+	// 1. Conservative matches BuildMixPlan identically.
+	cons := BuildMixPlanWithStrategy(DeckA, out, in, StrategyConservative)
+	legacy := BuildMixPlan(DeckA, out, in)
+	if cons != legacy {
+		t.Fatalf("Conservative plan differs from BuildMixPlan: cons=%+v legacy=%+v", cons, legacy)
+	}
+	if cons.IncomingStart != out.OptimalCueIn || cons.TransitionBars != 8 {
+		t.Errorf("unexpected conservative plan: %+v", cons)
+	}
+
+	// 2. Keep-the-Beat MUST cue incoming at BeatCueIn (12s) and finish before BeatCueOut (150s).
+	ktb := BuildMixPlanWithStrategy(DeckA, out, in, StrategyKeepTheBeat)
+	if ktb.Strategy != StrategyKeepTheBeat {
+		t.Errorf("expected StrategyKeepTheBeat, got %q", ktb.Strategy)
+	}
+	if ktb.IncomingStart != in.BeatCueIn {
+		t.Errorf("KeepTheBeat IncomingStart=%v, want BeatCueIn=%v", ktb.IncomingStart, in.BeatCueIn)
+	}
+	if ktb.TriggerTime >= out.BeatCueOut || ktb.TriggerTime < out.BeatCueOut-20*time.Second {
+		t.Errorf("KeepTheBeat TriggerTime=%v should complete around BeatCueOut=%v", ktb.TriggerTime, out.BeatCueOut)
+	}
+
+	// 3. Mashup with vocal lead-in cues incoming BEFORE BeatCueIn so vocals mash over outgoing beat
+	// and incoming beat drops right at BeatSwapProgress!
+	mash := BuildMixPlanWithStrategy(DeckA, out, in, StrategyMashup)
+	if mash.Strategy != StrategyMashup {
+		t.Errorf("expected StrategyMashup, got %q", mash.Strategy)
+	}
+	if mash.TransitionBars != 12 {
+		t.Errorf("expected 12-bar mashup on full-length tracks, got %d bars", mash.TransitionBars)
+	}
+	if mash.IncomingStart >= in.BeatCueIn {
+		t.Errorf("expected Mashup IncomingStart (%v) < BeatCueIn (%v) to layer vocal intro over outgoing beat", mash.IncomingStart, in.BeatCueIn)
+	}
+	if mash.BeatSwapProgress < 0.40 || mash.BeatSwapProgress > 0.80 {
+		t.Errorf("expected Mashup BeatSwapProgress in [0.40, 0.80], got %.3f", mash.BeatSwapProgress)
+	}
+	// At 120 BPM, 12 bars = 48 beats = 24s; 12s vocal lead-in = 24 beats -> BeatSwapProgress = 24/48 = 0.50!
+	if mash.IncomingStart != 0 || mash.BeatSwapProgress != 0.50 {
+		t.Errorf("expected exact bar-aligned mashup start=0s & BeatSwapProgress=0.50, got start=%v swap=%.3f", mash.IncomingStart, mash.BeatSwapProgress)
+	}
+
+	// 4. Mashup when incoming has NO vocal intro (beat starts immediately at BeatCueIn):
+	inNoLead := in
+	inNoLead.MelodyCueIn = in.BeatCueIn
+	mashNoLead := BuildMixPlanWithStrategy(DeckA, out, inNoLead, StrategyMashup)
+	if mashNoLead.IncomingStart != inNoLead.BeatCueIn {
+		t.Errorf("expected Mashup without melody lead-in to start at BeatCueIn=%v, got %v", inNoLead.BeatCueIn, mashNoLead.IncomingStart)
+	}
+	if mashNoLead.BeatSwapProgress != 0.65 {
+		t.Errorf("expected default Mashup BeatSwapProgress=0.65 without lead-in, got %.3f", mashNoLead.BeatSwapProgress)
+	}
+}

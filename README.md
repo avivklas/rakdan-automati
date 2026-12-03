@@ -58,15 +58,15 @@ Once installed, open `http://<raspberry-pi-ip>:8080` from any phone or laptop on
 ### Project Layout
 
 - `cmd/server/main.go` — Entrypoint wiring `AnalysisWorker`, `AudioMixer`, `DJController`, `SpotifyManager`, and the embedded HTTP/WebSocket server.
-- `internal/dj/` — Core domain types (`TrackMetadata`, `AudioSegment`, `MixPlan`, `PlaybackMode`), `BuildMixPlan`, Camelot harmonic distance, queue traversal (`sequential`, `random`, `energy_sort`), and the central `Controller` goroutine.
+- `internal/dj/` — Core domain types (`TrackMetadata`, `AudioSegment`, `MixPlan`, `PlaybackMode`, `CueStrategy`), strategy-aware `BuildMixPlanWithStrategy` (`conservative`, `keep_the_beat`, `mashup`), Camelot harmonic distance, queue traversal (`sequential`, `random`, `energy_sort`), and the central `Controller` goroutine.
 - `internal/audio/` —
-  - `fft.go` & `analyzer.go`: Pure-Go Radix-2 FFT, spectral flux onset detection, autocorrelation BPM locking (90–160 BPM), downbeat phase estimation, Krumhansl-Schmuckler Camelot key estimation, windowed RMS energy curves, structural segmentation (`low_energy`, `build`, `peak`, `outro`), and `OptimalCueIn`/`OptimalCueOut` discovery.
-  - `eq.go`: Real-time 3-band stereo DJ isolator EQ (`<250 Hz`, `250 Hz–2.5 kHz`, `>2.5 kHz`) and midpoint bass-swap crossfade curves.
-  - `mixer.go`: Real-time dual-deck `AudioMixer` with sample-accurate `MixPlan` triggering, downbeat-to-downbeat phase alignment, cubic Hermite tempo-matching ramp, EQ bass-swap crossfade, and soft-clipping master bus limiter.
+  - `fft.go` & `analyzer.go`: Pure-Go Radix-2 FFT, spectral flux onset detection, autocorrelation BPM locking (90–160 BPM), downbeat phase estimation, Krumhansl-Schmuckler Camelot key estimation, windowed RMS energy curves, on-beat kick contrast & vocal/melody curves, structural segmentation (`low_energy`, `build`, `peak`, `outro`), and strategy cue discovery (`OptimalCueIn`/`OptimalCueOut`, `BeatCueIn`/`BeatCueOut`, `MelodyCueIn`).
+  - `eq.go`: Real-time 3-band stereo DJ isolator EQ (`<250 Hz`, `250 Hz–2.5 kHz`, `>2.5 kHz`), midpoint bass-swap curves, and Mashup vocal-overlay + phased beat-swap curves (`ComputeMashupEQ`).
+  - `mixer.go`: Real-time dual-deck `AudioMixer` with sample-accurate `MixPlan` triggering, downbeat-to-downbeat phase alignment, cubic Hermite tempo-matching ramp, strategy-aware EQ crossfade/mashup phasing, and soft-clipping master bus limiter.
   - `source.go`: `LibrespotCaptureSource` (named pipe or ALSA loopback), `LocalFileSource` (WAV + ffmpeg), and `SynthDemoSource` (built-in 6-track electronic party set for immediate zero-hardware demo & testing).
   - `output.go`: Zero-CGo `ALSAOutput` (`aplay`), `WAVFileOutput` recorder, `ClockedNullSink`, and non-blocking `MonitorHub` for live browser audio monitoring (`/api/audio/monitor`).
 - `internal/spotify/` — Runtime Spotify OAuth2 flow + direct Access/Refresh Token injection + optional JSON persistence + playlist fetching via `github.com/zmb3/spotify/v2`.
-- `internal/server/` — REST & WebSocket server (`/`, `/callback`, `/api/auth/spotify`, `/api/playlist/load`, `/api/mode`, `/api/control/*`, `/ws/telemetry`, `/api/audio/monitor`).
+- `internal/server/` — REST & WebSocket server (`/`, `/callback`, `/api/auth/spotify`, `/api/playlist/load`, `/api/mode`, `/api/strategy`, `/api/control/*`, `/ws/telemetry`, `/api/audio/monitor`).
 - `web/` — Vanilla HTML5/CSS/JS tactile DJ remote embedded via `//go:embed`.
 - `install.sh` & `deploy/` — 1-click Raspberry Pi installer, `systemd` unit, and `asound.conf` ALSA loopback guide.
 

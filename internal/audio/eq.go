@@ -169,8 +169,102 @@ func ComputeBassSwapEQ(progress float64) (outEQ dj.EQBandLevels, inEQ dj.EQBandL
 	return outEQ, inEQ
 }
 
+// ComputeTransitionEQ dispatches to the EQ phasing curve matching the active CueStrategy.
+func ComputeTransitionEQ(strategy dj.CueStrategy, progress float64, beatSwapProgress float64) (outEQ dj.EQBandLevels, inEQ dj.EQBandLevels) {
+	if strategy == dj.StrategyMashup {
+		return ComputeMashupEQ(progress, beatSwapProgress)
+	}
+	return ComputeBassSwapEQ(progress)
+}
+
+// ComputeMashupEQ calculates 3-band isolator gains for a DJ vocal/melody mashup transition:
+//   - Stage 1 [0 .. swapStart]: keeps outgoing track's full beat/low-end (Low=1.0) while
+//     carving outgoing mids (1.0 -> 0.28) to create vocal headroom; cuts incoming bass completely
+//     (Low=0.0) while bringing incoming voice/melody (Mid -> 1.0, High -> 0.90) on top.
+//   - Stage 2 [swapStart .. swapEnd]: phases outgoing beat out (Low 1.0 -> 0.0) and incoming beat
+//     in (Low 0.0 -> 1.0) right at beatSwapProgress (aligned to incoming BeatCueIn / phrase boundary).
+//   - Stage 3 [swapEnd .. 1.0]: completes the phase by fading out remaining outgoing mid/high
+//     while locking incoming track at full unity (1.0, 1.0, 1.0).
+func ComputeMashupEQ(progress float64, beatSwapProgress float64) (outEQ dj.EQBandLevels, inEQ dj.EQBandLevels) {
+	if progress < 0 {
+		progress = 0
+	} else if progress > 1 {
+		progress = 1
+	}
+
+	swap := beatSwapProgress
+	if swap <= 0 {
+		swap = 0.65
+	}
+	if swap < 0.35 {
+		swap = 0.35
+	} else if swap > 0.82 {
+		swap = 0.82
+	}
+
+	const halfWidth = 0.08
+	swapStart := swap - halfWidth
+	swapEnd := swap + halfWidth
+	if swapStart < 0.15 {
+		swapStart = 0.15
+	}
+	if swapEnd > 0.92 {
+		swapEnd = 0.92
+	}
+
+	var outLow, outMid, outHigh float64
+	var inLow, inMid, inHigh float64
+
+	switch {
+	case progress <= swapStart:
+		// Stage 1: Mashup layer — outgoing beat drives the floor while incoming voice/melody rides on top.
+		m := progress / swapStart
+		outLow = 1.0
+		outMid = 0.28 + 0.72*math.Cos(m*(math.Pi/2.0))
+		outHigh = 0.65 + 0.35*math.Cos(m*(math.Pi/2.0))
+
+		inLow = 0.0
+		inMid = math.Sin(math.Min(1.0, m*1.45) * (math.Pi / 2.0))
+		inHigh = 0.90 * math.Sin(math.Min(1.0, m*1.30)*(math.Pi/2.0))
+
+	case progress <= swapEnd:
+		// Stage 2: Beat phase-in — smoothly swap low-end beat at the aligned drop/section.
+		t := (progress - swapStart) / (swapEnd - swapStart)
+		outLow = math.Cos(t * (math.Pi / 2.0))
+		outMid = 0.28 - 0.16*t
+		outHigh = 0.65 - 0.30*t
+
+		inLow = math.Sin(t * (math.Pi / 2.0))
+		inMid = 1.0
+		inHigh = 0.90 + 0.10*t
+
+	default:
+		// Stage 3: Complete phase — outgoing fades cleanly to silence, incoming holds full unity.
+		e := (progress - swapEnd) / (1.0 - swapEnd)
+		outLow = 0.0
+		outMid = 0.12 * math.Cos(e*(math.Pi/2.0))
+		outHigh = 0.35 * math.Cos(e*(math.Pi/2.0))
+
+		inLow = 1.0
+		inMid = 1.0
+		inHigh = 1.0
+	}
+
+	outEQ = dj.EQBandLevels{
+		Low:  clampGain(outLow),
+		Mid:  clampGain(outMid),
+		High: clampGain(outHigh),
+	}
+	inEQ = dj.EQBandLevels{
+		Low:  clampGain(inLow),
+		Mid:  clampGain(inMid),
+		High: clampGain(inHigh),
+	}
+	return outEQ, inEQ
+}
+
 func clampGain(v float64) float64 {
-	if v < 0 {
+	if v < 1e-9 {
 		return 0
 	}
 	if v > 1.2 {
