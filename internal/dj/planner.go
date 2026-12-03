@@ -14,11 +14,56 @@ func BuildMixPlan(outDeck DeckID, outgoing, incoming TrackMetadata) MixPlan {
 	return BuildMixPlanWithStrategy(outDeck, outgoing, incoming, StrategyConservative)
 }
 
+type harmonicBeatCandidate struct {
+	inBeats  int
+	outBeats int
+	penalty  float64 // Small preference for simpler ratios when pitch stretch is similar
+}
+
+var harmonicBeatCandidates = []harmonicBeatCandidate{
+	{1, 1, 0.000}, // Standard 1:1 beatmatch
+	{1, 2, 0.015}, // Half-time: 1 incoming beat = 2 outgoing beats (e.g. 150 -> 75 BPM)
+	{2, 1, 0.015}, // Double-time: 2 incoming beats = 1 outgoing beat (e.g. 75 -> 150 BPM)
+	{3, 4, 0.025}, // 3:4 metric modulation: 3 incoming bars = 4 outgoing bars (e.g. 128 -> 96 BPM)
+	{4, 3, 0.025}, // 4:3 metric modulation: 4 incoming bars = 3 outgoing bars (e.g. 96 -> 128 BPM)
+	{2, 3, 0.035}, // 2:3 triplet modulation: 2 incoming beats = 3 outgoing beats (e.g. 135 -> 90 BPM)
+	{3, 2, 0.035}, // 3:2 hemiola modulation: 3 incoming beats = 2 outgoing beats (e.g. 90 -> 135 BPM)
+}
+
+// SelectHarmonicBeatRatio chooses the cleanest musical beat alignment ratio (inBeats : outBeats)
+// between outgoing and incoming tempos so large BPM jumps never cause severe pitch/speed distortion.
+// Within ±11% BPM difference, standard 1:1 beatmatching is always used.
+func SelectHarmonicBeatRatio(outBPM, inBPM float64) (inBeats, outBeats int) {
+	if outBPM <= 0 || inBPM <= 0 {
+		return 1, 1
+	}
+	rawRatio := inBPM / outBPM
+	if math.Abs(rawRatio-1.0) <= 0.11 {
+		return 1, 1
+	}
+
+	bestIn, bestOut := 1, 1
+	bestCost := math.MaxFloat64
+	for _, c := range harmonicBeatCandidates {
+		target := float64(c.inBeats) / float64(c.outBeats)
+		cost := math.Abs(math.Log(rawRatio/target)) + c.penalty
+		if cost < bestCost {
+			bestCost = cost
+			bestIn = c.inBeats
+			bestOut = c.outBeats
+		}
+	}
+	return bestIn, bestOut
+}
+
 // BuildMixPlanWithStrategy computes a beatmatched transition plan tailored to the selected CueStrategy:
 //   - StrategyConservative: classic energy-threshold cue-in/out & midpoint bass swap.
 //   - StrategyKeepTheBeat: always cues in/out on sustained rhythmic beat sections (never no-beat phases).
 //   - StrategyMashup: keeps outgoing track's beat while layering incoming track's voice/melody,
 //     aligning incoming BeatCueIn to BeatSwapProgress to phase the beat in at the right section.
+//
+// When the BPM gap exceeds ±11%, it automatically selects a harmonic beat ratio (e.g. 3:4, 4:3,
+// 2:3, 3:2, 1:2, 2:1) so bars lock cleanly without chipmunk or slow-motion tempo distortion.
 func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, strategy CueStrategy) MixPlan {
 	strategy = ParseCueStrategy(string(strategy))
 
@@ -30,7 +75,12 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 	if inBPM <= 0 {
 		inBPM = outBPM
 	}
-	avgBPM := 0.5 * (outBPM + inBPM)
+	ratioIn, ratioOut := SelectHarmonicBeatRatio(outBPM, inBPM)
+	ratio := float64(ratioIn) / float64(ratioOut)
+
+	// Outgoing grid ramps smoothly from outBPM -> inBPM/ratio while incoming stays locked at ratio * curOutBPM.
+	outEndBPM := inBPM / ratio
+	avgOutBPM := 0.5 * (outBPM + outEndBPM)
 	inBeatSec := 60.0 / inBPM
 
 	outStart := outgoing.CueInForStrategy(strategy)
@@ -39,38 +89,61 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 		exitPoint = outgoing.Duration - 4*time.Second
 	}
 
-	// Select transition phrase length based on strategy and track durations.
+	// Select transition phrase length based on strategy, track durations, and harmonic bar cycle.
 	bars := 4
 	switch strategy {
 	case StrategyMashup:
 		if outgoing.Duration >= 90*time.Second && incoming.Duration >= 90*time.Second {
 			bars = 12
+		} else if ratioOut == 3 {
+			bars = 6
 		} else {
 			bars = 8
 		}
 		// Ensure the mashup transition fits comfortably inside the outgoing track's beat window.
 		playable := exitPoint - outStart - 6*time.Second
-		for bars > 4 {
-			candDur := time.Duration(float64(bars*4) * (60.0 / avgBPM) * float64(time.Second))
+		minBars := 4
+		if ratioOut == 3 {
+			minBars = 3
+		}
+		for bars > minBars {
+			candDur := time.Duration(float64(bars*4) * (60.0 / avgOutBPM) * float64(time.Second))
 			if candDur <= playable {
 				break
 			}
-			if bars > 8 {
-				bars = 8
-			} else if bars > 6 {
-				bars = 6
+			if ratioOut == 3 {
+				if bars > 9 {
+					bars = 9
+				} else if bars > 6 {
+					bars = 6
+				} else {
+					bars = 3
+				}
 			} else {
-				bars = 4
+				if bars > 8 {
+					bars = 8
+				} else if bars > 6 {
+					bars = 6
+				} else {
+					bars = 4
+				}
 			}
 		}
 	default:
 		// Use 8 bars (32 beats) on full-length club tracks, 4 bars (16 beats) on shorter tracks.
+		// For 3-bar harmonic cycles (4:3 or 2:3), align to 6 or 9 bars so both decks land on shared bar downbeats.
 		if outgoing.Duration >= 90*time.Second && incoming.Duration >= 90*time.Second {
-			bars = 8
+			if ratioOut == 3 {
+				bars = 9
+			} else {
+				bars = 8
+			}
+		} else if ratioOut == 3 {
+			bars = 6
 		}
 	}
 
-	transDur := time.Duration(float64(bars*4) * (60.0 / avgBPM) * float64(time.Second))
+	transDur := time.Duration(float64(bars*4) * (60.0 / avgOutBPM) * float64(time.Second))
 
 	// Trigger mix so the crossfade completes right as the outgoing track hits exitPoint.
 	trigger := exitPoint - transDur
@@ -108,8 +181,9 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 		if inBeatStart > incoming.MelodyCueIn {
 			availLeadSec := (inBeatStart - incoming.MelodyCueIn).Seconds()
 			rawLeadBeats := math.Round(availLeadSec / inBeatSec)
-			transBeats := float64(bars * 4)
-			maxLeadBeats := math.Floor(transBeats * 0.75)
+			// Total incoming beats elapsed during the transition accounts for harmonic beat ratio.
+			inTotalBeats := float64(bars*4) * ratio
+			maxLeadBeats := math.Floor(inTotalBeats * 0.75)
 			if maxLeadBeats >= 4 {
 				maxLeadBeats = math.Floor(maxLeadBeats/4.0) * 4.0
 			}
@@ -124,7 +198,7 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 					candStart = 0
 				}
 				inStart = candStart
-				p := progressForBeatFraction(leadBeats/transBeats, outBPM, inBPM)
+				p := progressForBeatFraction(leadBeats/inTotalBeats, outBPM, outEndBPM)
 				if p < 0.40 {
 					p = 0.40
 				} else if p > 0.80 {
@@ -146,6 +220,8 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 		TargetBPM:        math.Round(outBPM*10) / 10,
 		TransitionBars:   bars,
 		BeatSwapProgress: beatSwapProgress,
+		BeatRatioIn:      ratioIn,
+		BeatRatioOut:     ratioOut,
 	}
 }
 

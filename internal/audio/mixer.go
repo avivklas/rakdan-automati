@@ -104,13 +104,14 @@ func (d *deckRuntime) snapshot() dj.DeckSnapshot {
 }
 
 type activeTransition struct {
-	plan           dj.MixPlan
-	outDeck        dj.DeckID
-	inDeck         dj.DeckID
-	outNaturalBPM  float64
-	inNaturalBPM   float64
-	totalFrames    float64
-	elapsedFrames  float64
+	plan          dj.MixPlan
+	outDeck       dj.DeckID
+	inDeck        dj.DeckID
+	outNaturalBPM float64
+	inNaturalBPM  float64
+	beatRatio     float64 // Harmonic ratio inBeats/outBeats (e.g., 1.0, 0.75 for 3:4, 0.5 for 1:2)
+	totalFrames   float64
+	elapsedFrames float64
 }
 
 // MixerTelemetry holds a point-in-time snapshot of the real-time audio engine.
@@ -156,6 +157,19 @@ func volumeToGain(vol float64, muted bool) float64 {
 	}
 	// Smooth perceptual audio taper so 50% feels naturally half-loud on speakers.
 	return math.Pow(vol, 1.8)
+}
+
+func clampTempoRatio(r float64) float64 {
+	if math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 {
+		return 1.0
+	}
+	if r < 0.84 {
+		return 0.84
+	}
+	if r > 1.18 {
+		return 1.18
+	}
+	return r
 }
 
 // NewAudioMixer constructs a dual-deck AudioMixer targeting the provided OutputSink.
@@ -372,33 +386,70 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		inBPM = outBPM
 	}
 
-	// Align incoming cue start to match outgoing deck's exact current beat phase (downbeat-to-downbeat).
-	outPhase := outDeck.beatPhase()
+	// Determine harmonic beat alignment ratio (p incoming beats : q outgoing beats).
+	ratioIn, ratioOut := plan.BeatRatioIn, plan.BeatRatioOut
+	if ratioIn <= 0 || ratioOut <= 0 {
+		ratioIn, ratioOut = dj.SelectHarmonicBeatRatio(outBPM, inBPM)
+		plan.BeatRatioIn = ratioIn
+		plan.BeatRatioOut = ratioOut
+	}
+	beatRatio := float64(ratioIn) / float64(ratioOut)
+
+	// Align incoming cue start to match outgoing deck's exact harmonic beat cycle phase
+	// so both tracks hit shared cycle downbeats together to the exact sample.
 	inBeatSec := 60.0 / inBPM
 	baseStartSec := plan.IncomingStart.Seconds()
 	inOffset := inDeck.meta.FirstBeatOffset.Seconds()
-	var nearestBeat float64
-	if plan.Strategy == dj.StrategyKeepTheBeat {
-		// Never round backward before BeatCueIn into a no-beat phase.
-		nearestBeat = math.Ceil((baseStartSec-inOffset)/inBeatSec - 1e-6)
+	baseBeats := (baseStartSec - inOffset) / inBeatSec
+
+	var alignedBeats float64
+	if ratioIn == 1 && ratioOut == 1 {
+		outPhase := outDeck.beatPhase()
+		var nearestBeat float64
+		if plan.Strategy == dj.StrategyKeepTheBeat {
+			// Never round backward before BeatCueIn into a no-beat phase.
+			nearestBeat = math.Ceil(baseBeats - 1e-6)
+		} else {
+			nearestBeat = math.Round(baseBeats)
+		}
+		if nearestBeat < 0 {
+			nearestBeat = 0
+		}
+		alignedBeats = nearestBeat + outPhase
 	} else {
-		nearestBeat = math.Round((baseStartSec - inOffset) / inBeatSec)
+		outBeatSec := 60.0 / outBPM
+		outPosSec := outDeck.pos / float64(outDeck.buffer.SampleRate)
+		outRelBeats := (outPosSec - outDeck.meta.FirstBeatOffset.Seconds()) / outBeatSec
+		outCyclePhase := math.Mod(outRelBeats, float64(ratioOut)) / float64(ratioOut)
+		if outCyclePhase < 0 {
+			outCyclePhase += 1.0
+		}
+		targetInPhase := outCyclePhase * float64(ratioIn)
+		var cycleIdx float64
+		if plan.Strategy == dj.StrategyKeepTheBeat {
+			cycleIdx = math.Ceil((baseBeats-targetInPhase)/float64(ratioIn) - 1e-6)
+		} else {
+			cycleIdx = math.Round((baseBeats - targetInPhase) / float64(ratioIn))
+		}
+		if cycleIdx < 0 {
+			cycleIdx = 0
+		}
+		alignedBeats = cycleIdx*float64(ratioIn) + targetInPhase
 	}
-	if nearestBeat < 0 {
-		nearestBeat = 0
-	}
-	alignedStartSec := inOffset + (nearestBeat+outPhase)*inBeatSec
+	alignedStartSec := inOffset + alignedBeats*inBeatSec
 	if alignedStartSec < 0 {
 		alignedStartSec = 0
 	}
 
-	// Compute transition duration in output frames from TransitionBars (4 beats per bar).
+	// Compute transition duration in output frames from TransitionBars (4 outgoing beats per bar)
+	// using the harmonic outgoing tempo ramp: outBPM -> inBPM / beatRatio.
 	bars := plan.TransitionBars
 	if bars <= 0 {
 		bars = 4
 	}
-	avgBPM := 0.5 * (outBPM + inBPM)
-	plannedTransSec := float64(bars*4) * (60.0 / avgBPM)
+	outEndBPM := inBPM / beatRatio
+	avgOutBPM := 0.5 * (outBPM + outEndBPM)
+	plannedTransSec := float64(bars*4) * (60.0 / avgOutBPM)
 	transSec := plannedTransSec
 
 	// Clamp transition duration to remaining audio on outgoing deck so we never run dry mid-fade.
@@ -421,7 +472,7 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 	inDeck.eqFilter.Reset()
 	inDeck.pos = inDeck.buffer.FrameForDuration(time.Duration(alignedStartSec * float64(time.Second)))
 	inDeck.playing = true
-	inDeck.tempoRatio = outBPM / inBPM
+	inDeck.tempoRatio = clampTempoRatio((outBPM * beatRatio) / inBPM)
 	inDeck.volume = 1.0
 	outEQ, inEQ := ComputeTransitionEQ(plan.Strategy, 0, plan.BeatSwapProgress)
 	outDeck.eq = outEQ
@@ -433,6 +484,7 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		inDeck:        inID,
 		outNaturalBPM: outBPM,
 		inNaturalBPM:  inBPM,
+		beatRatio:     beatRatio,
 		totalFrames:   math.Max(1, transSec*float64(m.sampleRate)),
 		elapsedFrames: 0,
 	}
@@ -541,12 +593,18 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 			if prog >= 1.0 {
 				m.finishTransitionLocked()
 			} else {
-				// Smoothly ramp shared BPM from outgoing natural BPM toward incoming natural BPM.
-				currentBPM := tr.outNaturalBPM + (tr.inNaturalBPM-tr.outNaturalBPM)*prog
+				// Smoothly ramp outgoing tempo from outNaturalBPM -> inNaturalBPM/beatRatio while
+				// keeping incoming tempo locked at exact harmonic ratio (inEffectiveBPM / outEffectiveBPM == beatRatio).
+				r := tr.beatRatio
+				if r <= 0 {
+					r = 1.0
+				}
+				outEndBPM := tr.inNaturalBPM / r
+				curOutBPM := tr.outNaturalBPM + (outEndBPM-tr.outNaturalBPM)*prog
 				outDeck := m.deckLocked(tr.outDeck)
 				inDeck := m.deckLocked(tr.inDeck)
-				outDeck.tempoRatio = currentBPM / tr.outNaturalBPM
-				inDeck.tempoRatio = currentBPM / tr.inNaturalBPM
+				outDeck.tempoRatio = clampTempoRatio(curOutBPM / tr.outNaturalBPM)
+				inDeck.tempoRatio = clampTempoRatio((curOutBPM * r) / tr.inNaturalBPM)
 
 				outEQ, inEQ := ComputeTransitionEQ(tr.plan.Strategy, prog, tr.plan.BeatSwapProgress)
 				outDeck.eq = outEQ

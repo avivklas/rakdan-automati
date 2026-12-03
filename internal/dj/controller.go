@@ -947,17 +947,20 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 		c.statusMessage = strategyStatusLabel(c.strategy)
 		if c.backend == BackendLocalMixer && c.activeMeta != nil && c.standbyTrack != nil {
 			mt := c.mixer.Telemetry()
-			if mt.State != StateMixing {
+			if mt.State == StateMixing {
+				c.statusMessage = fmt.Sprintf("Cue strategy: %s (will apply to next transition)", strategyShortName(c.strategy))
+			} else {
 				standbyDeck := c.activeDeck.Other()
 				cueIn := c.standbyTrack.meta.CueInForStrategy(c.strategy)
 				c.mixer.LoadDeck(standbyDeck, c.standbyTrack.meta, c.standbyTrack.pcm, cueIn, false)
 				plan := BuildMixPlanWithStrategy(c.activeDeck, *c.activeMeta, c.standbyTrack.meta, c.strategy)
 				c.mixer.ArmMixPlan(&plan)
 				c.statusMessage = fmt.Sprintf(
-					"%s · Re-armed %s -> %s @ %s (%d bars)",
+					"%s · Re-armed %s -> %s @ %s (%d bars%s)",
 					strategyShortName(c.strategy),
 					c.activeMeta.Title, c.standbyTrack.meta.Title,
 					plan.TriggerTime.Round(time.Second), plan.TransitionBars,
+					harmonicRatioSuffix(plan),
 				)
 			}
 		}
@@ -1267,10 +1270,19 @@ func (c *Controller) handleAnalysisResult(res AnalyzedTrack) {
 	plan := BuildMixPlanWithStrategy(c.activeDeck, *c.activeMeta, res.Meta, c.strategy)
 	c.mixer.ArmMixPlan(&plan)
 	c.statusMessage = fmt.Sprintf(
-		"MixPlan armed (%s): %s -> %s at %s (%d bars, %.1f BPM)",
+		"MixPlan armed (%s): %s -> %s at %s (%d bars, %.1f BPM%s)",
 		strategyShortName(c.strategy), c.activeMeta.Title, res.Meta.Title,
 		plan.TriggerTime.Round(time.Second), plan.TransitionBars, plan.TargetBPM,
+		harmonicRatioSuffix(plan),
 	)
+}
+
+func harmonicRatioSuffix(plan MixPlan) string {
+	inB, outB := plan.EffectiveBeatRatio()
+	if inB == outB {
+		return ""
+	}
+	return fmt.Sprintf(", %d:%d harmonic sync", inB, outB)
 }
 
 func strategyShortName(s CueStrategy) string {

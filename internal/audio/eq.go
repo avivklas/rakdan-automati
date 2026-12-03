@@ -220,30 +220,30 @@ func ComputeMashupEQ(progress float64, beatSwapProgress float64) (outEQ dj.EQBan
 		// Stage 1: Mashup layer — outgoing beat drives the floor while incoming voice/melody rides on top.
 		m := progress / swapStart
 		outLow = 1.0
-		outMid = 0.28 + 0.72*math.Cos(m*(math.Pi/2.0))
-		outHigh = 0.65 + 0.35*math.Cos(m*(math.Pi/2.0))
+		outMid = 0.18 + 0.82*math.Cos(m*(math.Pi/2.0))
+		outHigh = 0.45 + 0.55*math.Cos(m*(math.Pi/2.0))
 
 		inLow = 0.0
-		inMid = math.Sin(math.Min(1.0, m*1.45) * (math.Pi / 2.0))
-		inHigh = 0.90 * math.Sin(math.Min(1.0, m*1.30)*(math.Pi/2.0))
+		inMid = 1.10 * math.Sin(math.Min(1.0, m*1.45)*(math.Pi/2.0))
+		inHigh = 0.95 * math.Sin(math.Min(1.0, m*1.30)*(math.Pi/2.0))
 
 	case progress <= swapEnd:
 		// Stage 2: Beat phase-in — smoothly swap low-end beat at the aligned drop/section.
 		t := (progress - swapStart) / (swapEnd - swapStart)
 		outLow = math.Cos(t * (math.Pi / 2.0))
-		outMid = 0.28 - 0.16*t
-		outHigh = 0.65 - 0.30*t
+		outMid = 0.18 - 0.10*t
+		outHigh = 0.45 - 0.25*t
 
 		inLow = math.Sin(t * (math.Pi / 2.0))
-		inMid = 1.0
-		inHigh = 0.90 + 0.10*t
+		inMid = 1.10 - 0.10*t
+		inHigh = 0.95 + 0.05*t
 
 	default:
 		// Stage 3: Complete phase — outgoing fades cleanly to silence, incoming holds full unity.
 		e := (progress - swapEnd) / (1.0 - swapEnd)
 		outLow = 0.0
-		outMid = 0.12 * math.Cos(e*(math.Pi/2.0))
-		outHigh = 0.35 * math.Cos(e*(math.Pi/2.0))
+		outMid = 0.08 * math.Cos(e*(math.Pi/2.0))
+		outHigh = 0.20 * math.Cos(e*(math.Pi/2.0))
 
 		inLow = 1.0
 		inMid = 1.0

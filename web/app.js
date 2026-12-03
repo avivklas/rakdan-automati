@@ -5,6 +5,8 @@
 
   let currentMode = "sequential";
   let currentStrategy = "conservative";
+  let pendingStrategy = null;
+  let strategyLockUntil = 0;
   let lastSnapshot = null;
   let ws = null;
   let wsReconnectTimer = null;
@@ -110,12 +112,12 @@
   function activeCuePoints(track, strategy) {
     if (!track) return { cueIn: 0, cueOut: 0, inLabel: "CUE IN", outLabel: "CUE OUT" };
     if (strategy === "keep_the_beat" || strategy === "mashup") {
-      const hasBeat = Boolean(track.has_beat || track.beat_cue_in > 0);
+      const hasBeat = Boolean(track.has_beat);
       return {
         cueIn: hasBeat ? (track.beat_cue_in || 0) : (track.optimal_cue_in || 0),
         cueOut: (hasBeat && track.beat_cue_out > 0) ? track.beat_cue_out : (track.optimal_cue_out || 0),
-        inLabel: "BEAT IN",
-        outLabel: "BEAT OUT",
+        inLabel: hasBeat ? "BEAT IN" : "CUE IN",
+        outLabel: hasBeat ? "BEAT OUT" : "CUE OUT",
       };
     }
     return {
@@ -527,7 +529,15 @@
       }
     }
 
-    const strategy = snap.cue_strategy || currentStrategy || "conservative";
+    let strategy = snap.cue_strategy || currentStrategy || "conservative";
+    if (pendingStrategy) {
+      if (snap.cue_strategy === pendingStrategy || Date.now() > strategyLockUntil) {
+        pendingStrategy = null;
+        strategyLockUntil = 0;
+      } else {
+        strategy = pendingStrategy;
+      }
+    }
     currentStrategy = strategy;
     document.querySelectorAll(".strategy-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.strategy === strategy);
@@ -555,6 +565,10 @@
 
     // MixPlan summary
     const plan = snap.current_plan;
+    const harmonicTag =
+      plan && plan.beat_ratio_in > 0 && plan.beat_ratio_out > 0 && plan.beat_ratio_in !== plan.beat_ratio_out
+        ? ` · ${plan.beat_ratio_in}:${plan.beat_ratio_out} SYNC`
+        : "";
     if (isSpotifyConnect) {
       const devName = snap.active_device_name || "Spotify Connect";
       $("mix-plan-summary").textContent = `FULL-LENGTH AUDIO ON ${devName.toUpperCase()}`;
@@ -566,21 +580,21 @@
         const swap = plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.65;
         const swapPct = Math.round(swap * 100);
         const phase = prog < swap - 0.08 ? "VOX OVER BEAT" : prog <= swap + 0.08 ? "PHASING BEAT" : "LOCKING IN";
-        $("mix-plan-summary").textContent = `MASHUP ${pct}% · ${phase} · BEAT SWAP @ ${swapPct}%`;
+        $("mix-plan-summary").textContent = `MASHUP ${pct}% · ${phase} · BEAT SWAP @ ${swapPct}%${harmonicTag}`;
       } else if (planStrat === "keep_the_beat") {
-        $("mix-plan-summary").textContent = `BEAT MIX ${pct}% · ${plan.transition_bars} BARS · BASS SWAP @ 50%`;
+        $("mix-plan-summary").textContent = `BEAT MIX ${pct}% · ${plan.transition_bars} BARS${harmonicTag} · BASS SWAP @ 50%`;
       } else {
-        $("mix-plan-summary").textContent = `MIXING ${pct}% · ${plan.transition_bars} BARS · BASS SWAP @ 50%`;
+        $("mix-plan-summary").textContent = `MIXING ${pct}% · ${plan.transition_bars} BARS${harmonicTag} · BASS SWAP @ 50%`;
       }
     } else if (plan) {
       const planStrat = plan.strategy || strategy;
       if (planStrat === "mashup") {
         const swapPct = Math.round((plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.65) * 100);
-        $("mix-plan-summary").textContent = `ARMED MASHUP @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS · BEAT SWAP ${swapPct}%`;
+        $("mix-plan-summary").textContent = `ARMED MASHUP @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · BEAT SWAP ${swapPct}%`;
       } else if (planStrat === "keep_the_beat") {
-        $("mix-plan-summary").textContent = `ARMED BEAT MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
+        $("mix-plan-summary").textContent = `ARMED BEAT MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
       } else {
-        $("mix-plan-summary").textContent = `ARMED MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
+        $("mix-plan-summary").textContent = `ARMED MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
       }
     } else {
       $("mix-plan-summary").textContent = "No transition armed";
@@ -1226,14 +1240,21 @@
     btn.addEventListener("click", async () => {
       const strategy = btn.dataset.strategy;
       currentStrategy = strategy;
+      pendingStrategy = strategy;
+      strategyLockUntil = Date.now() + 2500;
       document.querySelectorAll(".strategy-btn").forEach((b) => b.classList.toggle("active", b === btn));
       const descEl = $("strategy-desc");
       if (descEl) {
         descEl.textContent = STRATEGY_DESCRIPTIONS[strategy] || STRATEGY_DESCRIPTIONS.conservative;
       }
+      if (lastSnapshot) {
+        renderTelemetry(lastSnapshot);
+      }
       try {
         await postJSON("/api/strategy", { strategy });
       } catch (err) {
+        pendingStrategy = null;
+        strategyLockUntil = 0;
         showNotice(err.message, 6000);
       }
     });

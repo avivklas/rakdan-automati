@@ -173,3 +173,48 @@ func TestBuildMixPlanWithStrategies(t *testing.T) {
 		t.Errorf("expected default Mashup BeatSwapProgress=0.65 without lead-in, got %.3f", mashNoLead.BeatSwapProgress)
 	}
 }
+
+func TestSelectHarmonicBeatRatio(t *testing.T) {
+	cases := []struct {
+		outBPM  float64
+		inBPM   float64
+		wantIn  int
+		wantOut int
+	}{
+		{124, 128, 1, 1}, // close BPM -> 1:1
+		{120, 130, 1, 1}, // within ±11% -> 1:1
+		{128, 96, 3, 4},  // 0.75 -> 3:4
+		{96, 128, 4, 3},  // 1.333 -> 4:3
+		{135, 90, 2, 3},  // 0.667 -> 2:3
+		{90, 135, 3, 2},  // 1.500 -> 3:2
+		{150, 76, 1, 2},  // ~0.50 -> 1:2 half-time
+		{75, 148, 2, 1},  // ~2.00 -> 2:1 double-time
+	}
+	for _, tc := range cases {
+		gotIn, gotOut := SelectHarmonicBeatRatio(tc.outBPM, tc.inBPM)
+		if gotIn != tc.wantIn || gotOut != tc.wantOut {
+			t.Errorf("SelectHarmonicBeatRatio(%.0f, %.0f) = %d:%d, want %d:%d",
+				tc.outBPM, tc.inBPM, gotIn, gotOut, tc.wantIn, tc.wantOut)
+		}
+	}
+
+	// Verify BuildMixPlanWithStrategy aligns bars and populates BeatRatioIn/Out for 96 -> 128 (4:3).
+	out := TrackMetadata{ID: "a", BPM: 96, Duration: 180 * time.Second, OptimalCueIn: 8 * time.Second, OptimalCueOut: 160 * time.Second, BeatCueIn: 8 * time.Second, BeatCueOut: 160 * time.Second, HasBeat: true}
+	in := TrackMetadata{ID: "b", BPM: 128, Duration: 180 * time.Second, OptimalCueIn: 8 * time.Second, OptimalCueOut: 160 * time.Second, BeatCueIn: 16 * time.Second, BeatCueOut: 160 * time.Second, MelodyCueIn: 4 * time.Second, HasBeat: true}
+
+	plan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyKeepTheBeat)
+	if plan.BeatRatioIn != 4 || plan.BeatRatioOut != 3 {
+		t.Fatalf("expected 4:3 harmonic ratio, got %d:%d", plan.BeatRatioIn, plan.BeatRatioOut)
+	}
+	if plan.TransitionBars%3 != 0 {
+		t.Errorf("expected TransitionBars to be a multiple of 3 for 4:3 harmonic bar alignment, got %d", plan.TransitionBars)
+	}
+
+	mashPlan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyMashup)
+	if mashPlan.BeatRatioIn != 4 || mashPlan.BeatRatioOut != 3 {
+		t.Fatalf("expected 4:3 harmonic ratio in mashup plan, got %d:%d", mashPlan.BeatRatioIn, mashPlan.BeatRatioOut)
+	}
+	if mashPlan.IncomingStart >= in.BeatCueIn {
+		t.Errorf("expected harmonic mashup IncomingStart (%v) < BeatCueIn (%v)", mashPlan.IncomingStart, in.BeatCueIn)
+	}
+}

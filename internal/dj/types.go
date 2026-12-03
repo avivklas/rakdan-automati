@@ -99,8 +99,19 @@ type MixPlan struct {
 	TriggerTime      time.Duration `json:"trigger_time"`                 // Timestamp in outgoing track to start mix
 	IncomingStart    time.Duration `json:"incoming_start"`               // Cue-in timestamp in incoming track
 	TargetBPM        float64       `json:"target_bpm"`                   // Aligned tempo during transition
-	TransitionBars   int           `json:"transition_bars"`              // e.g., 4, 8, or 12 bars
+	TransitionBars   int           `json:"transition_bars"`              // e.g., 4, 6, 8, or 12 bars
 	BeatSwapProgress float64       `json:"beat_swap_progress,omitempty"` // 0..1 progress where incoming beat phases in
+	BeatRatioIn      int           `json:"beat_ratio_in,omitempty"`      // Harmonic beat ratio numerator (incoming beats, default 1)
+	BeatRatioOut     int           `json:"beat_ratio_out,omitempty"`     // Harmonic beat ratio denominator (outgoing beats, default 1)
+}
+
+// EffectiveBeatRatio returns the harmonic beat alignment ratio (inBeats : outBeats),
+// defaulting to 1:1 when unset. For example, 3:4 means 3 incoming beats align to 4 outgoing beats.
+func (p MixPlan) EffectiveBeatRatio() (inBeats, outBeats int) {
+	if p.BeatRatioIn > 0 && p.BeatRatioOut > 0 {
+		return p.BeatRatioIn, p.BeatRatioOut
+	}
+	return 1, 1
 }
 
 // PlaybackMode determines how the playlist is traversed.

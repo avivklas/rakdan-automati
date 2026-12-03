@@ -119,6 +119,7 @@ func computeSpectralFeatures(buf *Buffer, sampleRate float64) spectralFeatures {
 	binHz := sampleRate / float64(fftSize)
 	minFluxBin := int(math.Max(1, math.Floor(40.0/binHz)))
 	kickMaxBin := int(math.Min(float64(halfBins-1), math.Ceil(200.0/binHz)))
+	subKickMaxBin := int(math.Min(float64(kickMaxBin), math.Ceil(160.0/binHz)))
 	maxFluxBin := int(math.Min(float64(halfBins-1), math.Ceil(4500.0/binHz)))
 
 	vocalMinBin := int(math.Max(float64(kickMaxBin+1), math.Floor(280.0/binHz)))
@@ -145,6 +146,8 @@ func computeSpectralFeatures(buf *Buffer, sampleRate float64) spectralFeatures {
 					weight := 1.0
 					if k <= kickMaxBin {
 						weight = 1.6 // Emphasize kick/bass transients
+					}
+					if k <= subKickMaxBin {
 						frameKickFlux += diff
 					}
 					frameFlux += diff * weight
@@ -152,7 +155,7 @@ func computeSpectralFeatures(buf *Buffer, sampleRate float64) spectralFeatures {
 			}
 			prevMag[k] = mag
 
-			if k <= kickMaxBin {
+			if k <= subKickMaxBin {
 				lowSq += mag * mag
 			} else if k >= vocalMinBin && k <= vocalMaxBin {
 				vocalSq += mag * mag
@@ -682,10 +685,24 @@ func topFractionMean(vals []float64, frac float64, minCount int) float64 {
 	return sum / float64(k)
 }
 
-// analyzeBeatAndMelodyStructure builds normalized per-second beat presence and vocal/melody
-// presence curves, then discovers BeatCueIn (first sustained rhythmic beat, never no-beat),
-// BeatCueOut (last sustained rhythmic beat before dropout), and MelodyCueIn (earliest audible
-// voice/melody lead-in before BeatCueIn for mashup transitions).
+func localMax3(s []float64, idx int) float64 {
+	if idx < 0 || idx >= len(s) {
+		return 0
+	}
+	best := s[idx]
+	if idx > 0 && s[idx-1] > best {
+		best = s[idx-1]
+	}
+	if idx+1 < len(s) && s[idx+1] > best {
+		best = s[idx+1]
+	}
+	return best
+}
+
+// analyzeBeatAndMelodyStructure builds normalized per-second rhythmic beat presence and vocal/melody
+// presence curves using drift-proof local beat-period repeating-kick correlation and local 8-bin
+// phase folding. This strictly distinguishes repeating drum beats from loud beatless waves, vocal
+// intros, ambient pads, and single chord hits — even across 4+ minute songs with slight BPM drift.
 func (a *Analyzer) analyzeBeatAndMelodyStructure(
 	buf *Buffer,
 	sampleRate float64,
@@ -710,70 +727,176 @@ func (a *Analyzer) analyzeBeatAndMelodyStructure(
 		winSamples = DefaultSampleRate
 	}
 	numWins := (totalFrames + winSamples - 1) / winSamples
-	if numWins == 0 || len(feat.onset) < 4 {
+	nFrames := len(feat.kickOnset)
+	if numWins == 0 || nFrames < 8 {
 		return nil, nil, fallbackCueIn, fallbackCueOut, fallbackCueIn, false
 	}
 
 	onsetRate := sampleRate / float64(hopSize)
 	beatSec := 60.0 / math.Max(bpm, 60.0)
 	beatDur := time.Duration(beatSec * float64(time.Second))
-	offsetSec := beatOffset.Seconds()
+	periodFrames := beatSec * onsetRate
+	lag1 := int(math.Round(periodFrames))
+	lag2 := int(math.Round(periodFrames * 2.0))
+	if lag1 < 4 {
+		lag1 = 4
+	}
+	if lag2 < 8 {
+		lag2 = 8
+	}
 
-	winOnKick := make([]float64, numWins)
-	winGapKick := make([]float64, numWins)
-	winKickPulse := make([]float64, numWins)
+	// 1. Light 3-point Gaussian smoothing of 40-160 Hz kick onset to absorb ±1 frame drum swing.
+	smoothKick := make([]float64, nFrames)
+	for i := 0; i < nFrames; i++ {
+		prev, next := feat.kickOnset[i], feat.kickOnset[i]
+		if i > 0 {
+			prev = feat.kickOnset[i-1]
+		}
+		if i+1 < nFrames {
+			next = feat.kickOnset[i+1]
+		}
+		smoothKick[i] = 0.25*prev + 0.50*feat.kickOnset[i] + 0.25*next
+	}
+
+	// 2. Repeating-beat impulse envelope: a genuine kick drum MUST repeat 1 beat away (4-on-the-floor)
+	// or 2 beats away (half-time / hip-hop / rock kick on 1 & 3). A single loud wave, vocal swell,
+	// or chord hit has zero repeating impulse at ±lag1/±lag2 and collapses to 0.
+	repFwd := make([]float64, nFrames)
+	repBwd := make([]float64, nFrames)
+	repKick := make([]float64, nFrames)
+	for f := 0; f < nFrames; f++ {
+		sk := smoothKick[f]
+		if sk <= 0 {
+			continue
+		}
+		var fwd, bwd float64
+		if f+lag1 < nFrames {
+			if v := math.Sqrt(sk * localMax3(smoothKick, f+lag1)); v > fwd {
+				fwd = v
+			}
+		}
+		if f+lag2 < nFrames {
+			if v := 0.85 * math.Sqrt(sk*localMax3(smoothKick, f+lag2)); v > fwd {
+				fwd = v
+			}
+		}
+		if f-lag1 >= 0 {
+			if v := math.Sqrt(sk * localMax3(smoothKick, f-lag1)); v > bwd {
+				bwd = v
+			}
+		}
+		if f-lag2 >= 0 {
+			if v := 0.85 * math.Sqrt(sk*localMax3(smoothKick, f-lag2)); v > bwd {
+				bwd = v
+			}
+		}
+		repFwd[f] = fwd
+		repBwd[f] = bwd
+		if fwd >= bwd {
+			repKick[f] = fwd
+		} else {
+			repKick[f] = bwd
+		}
+	}
+
+	// 3. Per-second local 8-bin phase folding over a 2-second window centered at each second.
+	// Local folding eliminates cumulative BPM phase drift over 3-10 minute tracks while cancelling
+	// uniform non-percussive vibrato/rumble via peak-minus-median-floor contrast.
+	const phaseBins = 8
+	winRepPeak := make([]float64, numWins)
+	winRepFloor := make([]float64, numWins)
+	winBeatPulse := make([]float64, numWins)
 	winLow := make([]float64, numWins)
 	winVocal := make([]float64, numWins)
 
-	var onKickScratch []float64
+	var binSums [phaseBins]float64
+	var binCounts [phaseBins]int
+	var binMeans [phaseBins]float64
+	var sortedBins [phaseBins]float64
+
 	for w := 0; w < numWins; w++ {
+		// Exact 1-second window for low & vocal energy.
 		fStart := int(math.Floor(float64(w) * onsetRate))
 		fEnd := int(math.Floor(float64(w+1) * onsetRate))
 		if fStart < 0 {
 			fStart = 0
 		}
-		if fEnd > len(feat.onset) {
-			fEnd = len(feat.onset)
+		if fEnd > nFrames {
+			fEnd = nFrames
 		}
-		if fEnd <= fStart {
+		if fEnd > fStart {
+			var lowSum, vocalSum float64
+			for f := fStart; f < fEnd; f++ {
+				lowSum += feat.lowEnergy[f]
+				vocalSum += feat.vocalEnergy[f]
+			}
+			cnt := float64(fEnd - fStart)
+			winLow[w] = lowSum / cnt
+			winVocal[w] = vocalSum / cnt
+		}
+
+		// Local 2-second window [w-0.5s .. w+1.5s] (~4 beats) for drift-free phase folding.
+		locStart := int(math.Floor((float64(w) - 0.5) * onsetRate))
+		locEnd := int(math.Ceil((float64(w) + 1.5) * onsetRate))
+		if locStart < 0 {
+			locStart = 0
+		}
+		if locEnd > nFrames {
+			locEnd = nFrames
+		}
+		if locEnd <= locStart {
 			continue
 		}
 
-		onKickScratch = onKickScratch[:0]
-		var gapKickSum, lowSum, vocalSum float64
-		var gapCount int
-		for f := fStart; f < fEnd; f++ {
-			tSec := float64(f) / onsetRate
-			rel := (tSec - offsetSec) / beatSec
-			frac := rel - math.Floor(rel)
-			dist := math.Min(frac, 1.0-frac)
-			// Compare on-beat kick transients (dist <= 0.20) against inter-beat gaps
-			// (0.22 <= dist <= 0.40, safely avoiding 8th-note upbeats at dist ~0.50).
-			if dist <= 0.20 {
-				onKickScratch = append(onKickScratch, feat.kickOnset[f])
-			} else if dist >= 0.22 && dist <= 0.40 {
-				gapKickSum += feat.kickOnset[f]
-				gapCount++
+		for b := 0; b < phaseBins; b++ {
+			binSums[b] = 0
+			binCounts[b] = 0
+		}
+		for f := locStart; f < locEnd; f++ {
+			ph := math.Mod(float64(f-locStart), periodFrames) / periodFrames
+			b := int(math.Floor(ph * phaseBins))
+			if b < 0 {
+				b = 0
+			} else if b >= phaseBins {
+				b = phaseBins - 1
 			}
-			lowSum += feat.lowEnergy[f]
-			vocalSum += feat.vocalEnergy[f]
+			binSums[b] += repKick[f]
+			binCounts[b]++
 		}
-		count := float64(fEnd - fStart)
-		winOnKick[w] = topFractionMean(onKickScratch, 0.30, 2)
-		if gapCount > 0 {
-			winGapKick[w] = gapKickSum / float64(gapCount)
+		for b := 0; b < phaseBins; b++ {
+			if binCounts[b] > 0 {
+				binMeans[b] = binSums[b] / float64(binCounts[b])
+			} else {
+				binMeans[b] = 0
+			}
+			sortedBins[b] = binMeans[b]
 		}
-		// Subtracting inter-beat gap flux cancels uniform vibrato/noise/limiter warmth while preserving kicks.
-		pulse := winOnKick[w] - 1.25*winGapKick[w]
-		if pulse > 0 {
-			winKickPulse[w] = pulse
+		sort.Float64s(sortedBins[:])
+		floorVal := 0.5 * (sortedBins[phaseBins/2-1] + sortedBins[phaseBins/2])
+
+		bestPeak := 0.0
+		for b := 0; b < phaseBins; b++ {
+			left := binMeans[(b+phaseBins-1)%phaseBins]
+			right := binMeans[(b+1)%phaseBins]
+			adj := left
+			if right > adj {
+				adj = right
+			}
+			v := 0.65*binMeans[b] + 0.35*adj
+			if v > bestPeak {
+				bestPeak = v
+			}
 		}
-		winLow[w] = lowSum / count
-		winVocal[w] = vocalSum / count
+
+		winRepPeak[w] = bestPeak
+		winRepFloor[w] = floorVal
+		if pulse := bestPeak - 1.35*floorVal; pulse > 0 {
+			winBeatPulse[w] = pulse
+		}
 	}
 
-	p95OnKick := percentile95(winOnKick)
-	p95KickPulse := percentile95(winKickPulse)
+	p95RepPeak := percentile95(winRepPeak)
+	p95BeatPulse := percentile95(winBeatPulse)
 	p95Low := percentile95(winLow)
 	p95Vocal := percentile95(winVocal)
 
@@ -784,30 +907,27 @@ func (a *Analyzer) analyzeBeatAndMelodyStructure(
 		}
 	}
 
-	// Measure on-beat vs inter-beat-gap kick contrast across the strongest kick windows.
-	// Real rhythmic drum tracks concentrate kick transients on the beat grid (contrast >> 2.0),
-	// while beatless vocals (even with vibrato) and ambient pads have uniform phase energy (~1.0).
-	var activeOnSum, activeGapSum float64
+	// Measure local phase contrast across the strongest rhythmic windows.
+	var activePeakSum, activeFloorSum float64
 	for w := 0; w < numWins; w++ {
-		if winOnKick[w] >= 0.45*p95OnKick {
-			activeOnSum += winOnKick[w]
-			activeGapSum += winGapKick[w]
+		if winRepPeak[w] >= 0.45*p95RepPeak {
+			activePeakSum += winRepPeak[w]
+			activeFloorSum += winRepFloor[w]
 		}
 	}
-	beatContrast := activeOnSum / (activeGapSum + 1e-9)
+	beatContrast := activePeakSum / (activeFloorSum + 1e-9)
 
-	// Scale-invariant check that the track actually contains rhythmic low-end percussion/beat.
+	// Scale-invariant verification that the track contains genuine repeating percussive beats.
 	lowShare := p95Low / (p95Low + p95Vocal + 1e-9)
-	kickTransientScale := p95KickPulse / (peakRMS*float64(fftSize) + 1e-9)
-	trackHasRhythm := p95KickPulse > 1e-3 && p95Low > 1e-3 && lowShare >= 0.05 && kickTransientScale >= 0.02 && beatContrast >= 1.8
+	kickTransientScale := p95BeatPulse / (peakRMS*float64(fftSize) + 1e-9)
+	trackHasRhythm := p95BeatPulse > 1e-3 && p95Low > 1e-3 && lowShare >= 0.03 && kickTransientScale >= 0.012 && beatContrast >= 1.85
 
 	beatRaw := make([]float64, numWins)
 	if trackHasRhythm {
 		for w := 0; w < numWins; w++ {
-			pulseNorm := clamp01(winKickPulse[w] / p95KickPulse)
+			pulseNorm := clamp01(winBeatPulse[w] / p95BeatPulse)
 			lowNorm := clamp01(winLow[w] / p95Low)
-			// Require both periodic on-beat kick pulse and genuine low-end energy.
-			v := clamp01(pulseNorm * (0.35 + 0.65*clamp01(lowNorm/0.30)))
+			v := clamp01(pulseNorm * (0.35 + 0.65*clamp01(lowNorm/0.25)))
 			beatRaw[w] = math.Round(v*1000) / 1000
 		}
 	}
@@ -819,10 +939,10 @@ func (a *Analyzer) analyzeBeatAndMelodyStructure(
 		return beatCurve, melodyCurve, fallbackCueIn, fallbackCueOut, fallbackCueIn, false
 	}
 
-	const beatActiveThresh = 0.30
+	const beatActiveThresh = 0.28
 
-	// Find first sustained beat window (checking forward lookahead so a 1-second drum fill
-	// inside a beatless intro never tricks keep-the-beat into cueing before the groove locks).
+	// Find first sustained beat window (checking forward lookahead so a brief fill inside a
+	// beatless intro never tricks keep-the-beat into cueing before the groove locks).
 	firstBeatIdx := -1
 	for i := 0; i < numWins; i++ {
 		if beatRaw[i] < beatActiveThresh {
@@ -884,74 +1004,59 @@ func (a *Analyzer) analyzeBeatAndMelodyStructure(
 
 	hasBeat = true
 
-	// Helper to inspect local kick onset peak around a candidate beat tick timestamp.
-	tickKickPeak := func(t time.Duration) float64 {
-		cSec := t.Seconds()
-		loF := int(math.Floor((cSec - 0.12*beatSec) * onsetRate))
-		hiF := int(math.Ceil((cSec + 0.18*beatSec) * onsetRate))
-		if loF < 0 {
-			loF = 0
-		}
-		if hiF >= len(feat.kickOnset) {
-			hiF = len(feat.kickOnset) - 1
-		}
-		best := 0.0
-		for f := loF; f <= hiF; f++ {
-			if feat.kickOnset[f] > best {
-				best = feat.kickOnset[f]
-			}
-		}
-		return best
-	}
-
-	// Sub-second refinement for BeatCueIn: locate exact first beat tick with active kick onset
-	// near firstBeatIdx so we land directly on the first beat and never in a no-beat phase.
-	searchLo := time.Duration(firstBeatIdx-1) * time.Second
-	if searchLo < 0 {
-		searchLo = 0
-	}
-	searchHi := time.Duration(firstBeatIdx+2) * time.Second
-	if searchHi > totalDur {
-		searchHi = totalDur
+	// Drift-proof sub-second refinement for BeatCueIn: find exact first repeating kick frame
+	// near firstBeatIdx using repFwd (so we land directly on the first real beat, never before it).
+	p95RepFrame := percentile95(repKick)
+	inLoF := int(math.Floor(math.Max(0, float64(firstBeatIdx)-1.0) * onsetRate))
+	inHiF := int(math.Ceil(math.Min(totalDur.Seconds(), float64(firstBeatIdx)+1.5) * onsetRate))
+	if inHiF > nFrames {
+		inHiF = nFrames
 	}
 	beatCueIn = snapToBeatCeil(time.Duration(firstBeatIdx)*time.Second, beatOffset, beatDur)
-	startTick := snapToBeatCeil(searchLo, beatOffset, beatDur)
-	for t := startTick; t <= searchHi; t += beatDur {
-		if tickKickPeak(t) >= 0.25*p95OnKick {
-			nextTick := t + beatDur
-			if nextTick > totalDur || tickKickPeak(nextTick) >= 0.18*p95OnKick {
-				beatCueIn = t
-				break
+	for f := inLoF; f < inHiF; f++ {
+		if repFwd[f] >= 0.30*p95RepFrame {
+			// Walk forward a few frames while rising to lock onto the exact kick peak attack.
+			peakF := f
+			limit := f + 5
+			if limit > inHiF {
+				limit = inHiF
 			}
+			for g := f + 1; g < limit; g++ {
+				if repFwd[g] > repFwd[peakF] {
+					peakF = g
+				} else {
+					break
+				}
+			}
+			beatCueIn = time.Duration((float64(peakF) / onsetRate) * float64(time.Second))
+			break
 		}
 	}
 	if beatCueIn < 0 {
 		beatCueIn = 0
 	}
 
-	// Sub-second refinement for BeatCueOut: locate exact last active beat tick before dropout.
-	outLo := time.Duration(lastBeatIdx-1) * time.Second
-	if outLo < beatCueIn {
-		outLo = beatCueIn
-	}
-	outHi := time.Duration(lastBeatIdx+2) * time.Second
-	if outHi > totalDur {
-		outHi = totalDur
+	// Drift-proof sub-second refinement for BeatCueOut: find last repeating kick frame near lastBeatIdx.
+	outLoF := int(math.Floor(math.Max(beatCueIn.Seconds(), float64(lastBeatIdx)-1.0) * onsetRate))
+	outHiF := int(math.Ceil(math.Min(totalDur.Seconds(), float64(lastBeatIdx)+1.5) * onsetRate))
+	if outHiF > nFrames {
+		outHiF = nFrames
 	}
 	rawBeatOut := time.Duration(lastBeatIdx+1) * time.Second
-	lastActiveTick := time.Duration(-1)
-	for t := snapToBeatCeil(outLo, beatOffset, beatDur); t <= outHi; t += beatDur {
-		if tickKickPeak(t) >= 0.22*p95OnKick {
-			lastActiveTick = t
+	lastKickF := -1
+	for f := outHiF - 1; f >= outLoF; f-- {
+		if repBwd[f] >= 0.25*p95RepFrame {
+			lastKickF = f
+			break
 		}
 	}
-	if lastActiveTick >= beatCueIn {
-		rawBeatOut = lastActiveTick + beatDur
+	if lastKickF >= 0 {
+		rawBeatOut = time.Duration((float64(lastKickF)/onsetRate)*float64(time.Second)) + beatDur
 	}
 	if rawBeatOut > totalDur-2*time.Second && totalDur > 10*time.Second {
 		rawBeatOut = totalDur - 2*time.Second
 	}
-	beatCueOut = snapToBeat(rawBeatOut, beatOffset, beatDur)
+	beatCueOut = rawBeatOut
 	if beatCueOut <= beatCueIn+4*time.Second {
 		beatCueOut = fallbackCueOut
 		if beatCueOut <= beatCueIn+2*time.Second {
@@ -966,23 +1071,23 @@ func (a *Analyzer) analyzeBeatAndMelodyStructure(
 		melStart := firstBeatIdx
 		quietGap := 0
 		for i := firstBeatIdx - 1; i >= 0; i-- {
-			if melodyRaw[i] >= 0.22 {
+			if melodyRaw[i] >= 0.15 {
 				melStart = i
 				quietGap = 0
 			} else {
 				quietGap++
-				if quietGap > 1 {
+				if quietGap > 2 {
 					break
 				}
 			}
 		}
 		if melStart < firstBeatIdx {
-			snapped := snapToBeat(time.Duration(melStart)*time.Second, beatOffset, beatDur)
-			if snapped < 0 {
-				snapped = 0
+			cand := time.Duration(melStart) * time.Second
+			if cand < 0 {
+				cand = 0
 			}
-			if snapped <= beatCueIn {
-				melodyCueIn = snapped
+			if cand <= beatCueIn {
+				melodyCueIn = cand
 			}
 		}
 	}

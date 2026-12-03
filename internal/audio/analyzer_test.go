@@ -498,3 +498,148 @@ func TestAudioMixerMashupAndKeepTheBeatTransitions(t *testing.T) {
 		}
 	})
 }
+
+func TestAnalyzerBeatDetectionHandlesLongTrackBPMDriftAndLoudWaveIntro(t *testing.T) {
+	// Simulate a realistic 120-second track with:
+	//  0..6s:    quiet ambient
+	//  6..18s:   LOUD non-beat wave swell + single big sub/chord hit at 6s (RMS ~85%, ZERO repeating beat!)
+	//  18..102s: real repeating beat with 0.6 BPM tempo drift (124.0 -> 124.6 BPM -> >0.4 beat drift!)
+	//  102..120s: LOUD beatless vocal/pad wave outro (RMS ~85%, ZERO repeating beat!)
+	const totalSec = 120.0
+	sr := DefaultSampleRate
+	totalFrames := int(totalSec * float64(sr))
+	buf := NewBuffer(sr, 2, totalFrames)
+	melFreqs := [4]float64{392.0, 493.88, 587.33, 783.99}
+
+	beatPhase := 0.0
+	for i := 0; i < totalFrames; i++ {
+		t := float64(i) / float64(sr)
+		// Slight live-drummer / master tempo drift across the beat section.
+		instBPM := 124.0 + 0.6*(t/totalSec)
+		beatPhase += (instBPM / 60.0) / float64(sr)
+		beatFrac := beatPhase - math.Floor(beatPhase)
+		tInBeat := beatFrac * (60.0 / instBPM)
+
+		var mel, kick, bass float64
+		switch {
+		case t < 6.0:
+			mel = 0.12 * math.Sin(2.0*math.Pi*440.0*t)
+		case t < 18.0:
+			// LOUD beatless wave + single big chord hit at t=6.0s (NOT a repeating beat!).
+			for idx, f := range melFreqs {
+				mel += math.Sin(2.0*math.Pi*f*t) * (0.35 / float64(idx+1))
+			}
+			if t >= 6.0 && t < 6.25 {
+				// One isolated low boom at the start of the wave (must NOT fool repeating-beat detector!).
+				tau := t - 6.0
+				bass = math.Sin(2.0*math.Pi*65.0*tau) * math.Exp(-tau*14.0) * 0.85
+			}
+			mel *= 1.35
+		case t < 102.0:
+			// Real repeating 4-on-the-floor beat with tempo drift.
+			for idx, f := range melFreqs {
+				mel += math.Sin(2.0*math.Pi*f*t) * (0.25 / float64(idx+1))
+			}
+			if tInBeat < 0.18 {
+				env := math.Exp(-tInBeat * 22.0)
+				phase := 2.0 * math.Pi * (48.0*tInBeat + (110.0/38.0)*(1.0-math.Exp(-38.0*tInBeat)))
+				kick = math.Sin(phase) * env * 0.80
+			}
+			bass = math.Sin(2.0*math.Pi*55.0*t) * math.Min(1.0, tInBeat/0.09) * 0.35
+		default:
+			// LOUD beatless wave outro.
+			for idx, f := range melFreqs {
+				mel += math.Sin(2.0*math.Pi*f*t) * (0.35 / float64(idx+1))
+			}
+			mel *= 1.35
+		}
+
+		s := float32(math.Tanh((mel + kick + bass) * 0.65))
+		buf.Samples[i*2] = s
+		buf.Samples[i*2+1] = s
+	}
+
+	analyzer := NewAnalyzer()
+	meta := analyzer.Analyze(dj.PlaylistTrack{ID: "drift-1", Title: "Drifting Real Song"}, buf)
+
+	if !meta.HasBeat {
+		t.Fatalf("expected HasBeat=true on 120s track with real beat & 0.6 BPM drift")
+	}
+	// Conservative cues early on the loud wave at ~6s.
+	if meta.OptimalCueIn > 9*time.Second {
+		t.Errorf("expected conservative OptimalCueIn to cue on loud wave (~6s), got %v", meta.OptimalCueIn)
+	}
+	// Keep-the-beat MUST ignore the loud non-beat wave (6..18s) and land on the real beat at ~18s!
+	if meta.BeatCueIn < 17*time.Second || meta.BeatCueIn > 19500*time.Millisecond {
+		t.Errorf("BeatCueIn=%v should land on repeating beat (~18s), not on loud wave (6..18s)", meta.BeatCueIn)
+	}
+	// Keep-the-beat MUST exit at ~102s, before the loud beatless outro wave!
+	if meta.BeatCueOut < 99*time.Second || meta.BeatCueOut > 105*time.Second {
+		t.Errorf("BeatCueOut=%v should exit around end of beat (~102s), before beatless outro wave", meta.BeatCueOut)
+	}
+	// MelodyCueIn must detect the 6..18s loud melodic wave leading into BeatCueIn.
+	if meta.MelodyCueIn > 8*time.Second {
+		t.Errorf("expected MelodyCueIn near start of loud wave (<=8s), got %v", meta.MelodyCueIn)
+	}
+}
+
+func TestAudioMixerHarmonicBeatTransitionLargeBPMGap(t *testing.T) {
+	// 128 BPM outgoing -> 96 BPM incoming (-25% BPM gap) MUST align via 3:4 harmonic beat ratio
+	// so neither deck suffers chipmunk/sludge pitch distortion!
+	bufA := SynthesizeElectronicTrack(SynthTrackSpec{
+		ID: "house-128", Title: "House 128", BPM: 128, RootMIDI: 45, Minor: true,
+		DurationSec: 36, IntroSec: 4, BuildSec: 2, OutroSec: 4, EnergyLevel: 0.9,
+	}, DefaultSampleRate)
+	bufB := SynthesizeElectronicTrack(SynthTrackSpec{
+		ID: "hiphop-96", Title: "HipHop 96", BPM: 96, RootMIDI: 48, Minor: true,
+		DurationSec: 36, IntroSec: 4, BuildSec: 2, OutroSec: 4, EnergyLevel: 0.9,
+	}, DefaultSampleRate)
+
+	metaA := dj.TrackMetadata{ID: "house-128", Title: "House 128", BPM: 128, Duration: 36 * time.Second, OptimalCueIn: 6 * time.Second, OptimalCueOut: 32 * time.Second, BeatCueIn: 6 * time.Second, BeatCueOut: 32 * time.Second, HasBeat: true}
+	metaB := dj.TrackMetadata{ID: "hiphop-96", Title: "HipHop 96", BPM: 96, Duration: 36 * time.Second, OptimalCueIn: 6 * time.Second, OptimalCueOut: 32 * time.Second, BeatCueIn: 6 * time.Second, BeatCueOut: 32 * time.Second, HasBeat: true}
+
+	plan := dj.BuildMixPlanWithStrategy(dj.DeckA, metaA, metaB, dj.StrategyKeepTheBeat)
+	if plan.BeatRatioIn != 3 || plan.BeatRatioOut != 4 {
+		t.Fatalf("expected 3:4 harmonic ratio for 128->96 BPM, got %d:%d", plan.BeatRatioIn, plan.BeatRatioOut)
+	}
+	plan.TriggerTime = 7 * time.Second
+	plan.TransitionBars = 4
+
+	mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
+	mixer.LoadDeck(dj.DeckA, metaA, bufA, metaA.BeatCueIn, true)
+	mixer.LoadDeck(dj.DeckB, metaB, bufB, metaB.BeatCueIn, false)
+	mixer.ArmMixPlan(&plan)
+
+	sawHarmonicSync := false
+	sawCompleted := false
+	maxBlocks := (12 * DefaultSampleRate) / mixerBlockFrames
+	for i := 0; i < maxBlocks; i++ {
+		mixer.RenderBlock(mixerBlockFrames)
+		tel := mixer.Telemetry()
+		if tel.State == dj.StateMixing {
+			// Neither deck should stretch wildly! Both should stay right around 1.0 (±5%).
+			if tel.DeckA.TempoRatio < 0.95 || tel.DeckA.TempoRatio > 1.05 ||
+				tel.DeckB.TempoRatio < 0.95 || tel.DeckB.TempoRatio > 1.05 {
+				t.Fatalf("unexpected severe pitch/tempo distortion during 3:4 harmonic mix: DeckA=%.3f DeckB=%.3f",
+					tel.DeckA.TempoRatio, tel.DeckB.TempoRatio)
+			}
+			// Effective BPM ratio must stay locked at 3:4 (0.75).
+			if tel.DeckA.EffectiveBPM > 0 {
+				effRatio := tel.DeckB.EffectiveBPM / tel.DeckA.EffectiveBPM
+				if math.Abs(effRatio-0.75) <= 0.02 {
+					sawHarmonicSync = true
+				}
+			}
+		}
+		if sawHarmonicSync && tel.State == dj.StatePlaying && tel.ActiveDeck == dj.DeckB {
+			sawCompleted = true
+			break
+		}
+	}
+	if !sawHarmonicSync {
+		t.Fatalf("expected harmonic 3:4 effective BPM ratio (0.75) during transition")
+	}
+	if !sawCompleted {
+		t.Fatalf("expected harmonic 3:4 transition to complete and promote Deck B")
+	}
+}
