@@ -356,7 +356,7 @@ func TestAnalyzerBeatStartsAtBuildAndAmbientFallback(t *testing.T) {
 }
 
 func TestMashupEQCurveAndContinuity(t *testing.T) {
-	const swap = 0.65
+	const swap = 0.88
 
 	// Endpoints must match unity/silence cleanly (zero pop).
 	out0, in0 := ComputeMashupEQ(0.0, swap)
@@ -368,35 +368,45 @@ func TestMashupEQCurveAndContinuity(t *testing.T) {
 		t.Fatalf("unexpected Mashup EQ at p=1: out=%+v in=%+v", out1, in1)
 	}
 
-	// During mashup vocal overlay (before beat swap): outgoing holds full beat (Low=1) with carved mids,
-	// while incoming cuts bass completely (Low=0) and brings voice/melody (Mid) prominently on top.
+	// During locked mashup hold (before sharp shift): outgoing holds full beat (Low=1) with deeply
+	// carved mids and tightened highs, while incoming cuts bass (Low=0) and brings voice/melody & highs on top.
 	outMash, inMash := ComputeMashupEQ(0.45, swap)
 	if outMash.Low < 0.99 {
-		t.Errorf("expected outgoing beat (Low) full during mashup phase, got %+v", outMash)
+		t.Errorf("expected outgoing beat (Low) full during mashup hold, got %+v", outMash)
 	}
-	if outMash.Mid > 0.55 {
-		t.Errorf("expected outgoing Mid carved for vocal headroom during mashup, got %+v", outMash)
+	if outMash.Mid > 0.15 || outMash.High > 0.45 {
+		t.Errorf("expected outgoing Mid deeply carved and High tightened during mashup hold, got %+v", outMash)
 	}
 	if inMash.Low != 0 {
-		t.Errorf("expected incoming bass strictly muted during mashup vocal phase, got %+v", inMash)
+		t.Errorf("expected incoming bass strictly muted during mashup hold, got %+v", inMash)
 	}
-	if inMash.Mid < 0.95 {
-		t.Errorf("expected incoming voice/melody (Mid) prominent during mashup phase, got %+v", inMash)
+	if inMash.Mid < 1.10 || inMash.High < 0.88 {
+		t.Errorf("expected incoming voice/melody (Mid) & highs prominent during mashup hold, got %+v", inMash)
 	}
 
-	// At beatSwapProgress: balanced beat crossover.
+	// Just before the sharp shift (swap - 0.02): still cleanly locked in mashup hold (no premature mushy fade).
+	outPre, inPre := ComputeMashupEQ(swap-0.02, swap)
+	if outPre.Low < 0.99 || inPre.Low != 0 {
+		t.Errorf("expected mashup hold right up to sharp shift at p=%.2f, got out=%+v in=%+v", swap-0.02, outPre, inPre)
+	}
+
+	// At beatSwapProgress: balanced bass crossover mid-shift.
 	outSwap, inSwap := ComputeMashupEQ(swap, swap)
 	if math.Abs(outSwap.Low-inSwap.Low) > 0.05 {
 		t.Errorf("expected balanced beat swap at progress=%.2f, got out=%+v in=%+v", swap, outSwap, inSwap)
 	}
 
-	// After beat swap: incoming holds full beat & unity while outgoing bass is gone.
-	outPost, inPost := ComputeMashupEQ(0.85, swap)
-	if outPost.Low != 0 || inPost.Low < 0.99 || inPost.Mid < 0.99 || inPost.High < 0.99 {
-		t.Errorf("expected incoming full unity and outgoing Low=0 after beat swap, got out=%+v in=%+v", outPost, inPost)
+	// Immediately after the sharp shift (swap + 0.02): outgoing is completely cut across all bands
+	// while incoming beat, mids, and highs are kicked straight to full unity.
+	outPost, inPost := ComputeMashupEQ(swap+0.02, swap)
+	if outPost.Low != 0 || outPost.Mid != 0 || outPost.High != 0 {
+		t.Errorf("expected outgoing completely cut right after sharp shift, got %+v", outPost)
+	}
+	if inPost.Low < 0.99 || inPost.Mid < 0.99 || inPost.High < 0.99 {
+		t.Errorf("expected incoming full unity right after sharp shift, got %+v", inPost)
 	}
 
-	// Verify C0 continuity across 1000 steps (no sudden jumps or clicks).
+	// Verify C0 continuity across 1000 steps (click-free sharp cosine shift).
 	prevOut, prevIn := ComputeMashupEQ(0, swap)
 	for i := 1; i <= 1000; i++ {
 		p := float64(i) / 1000.0
@@ -409,7 +419,7 @@ func TestMashupEQCurveAndContinuity(t *testing.T) {
 			math.Abs(curIn.Mid - prevIn.Mid),
 			math.Abs(curIn.High - prevIn.High),
 		} {
-			if d > 0.03 {
+			if d > 0.06 {
 				t.Fatalf("discontinuity in Mashup EQ at p=%.3f (delta=%.4f): prevOut=%+v curOut=%+v prevIn=%+v curIn=%+v",
 					p, d, prevOut, curOut, prevIn, curIn)
 			}
@@ -431,8 +441,8 @@ func TestAudioMixerMashupAndKeepTheBeatTransitions(t *testing.T) {
 	metaA := analyzer.Analyze(dj.PlaylistTrack{ID: "track-a", Title: "Beat Driver"}, bufA)
 	metaB := analyzer.Analyze(dj.PlaylistTrack{ID: "track-b", Title: "Vocal Anthem"}, bufB)
 
-	// 1. Test Mashup transition: outgoing keeps beat (Low=1) while incoming overlays melody (Low=0, Mid>0.8),
-	// then beats swap cleanly and transition completes.
+	// 1. Test snappy Mashup transition: outgoing holds beat (Low=1) while incoming overlays melody (Low=0, Mid>1.0),
+	// then a sharp aligned shift cuts outgoing completely and kicks incoming beat/highs to unity.
 	t.Run("Mashup", func(t *testing.T) {
 		mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
 		mixer.LoadDeck(dj.DeckA, metaA, bufA, metaA.CueInForStrategy(dj.StrategyMashup), true)
@@ -440,12 +450,12 @@ func TestAudioMixerMashupAndKeepTheBeatTransitions(t *testing.T) {
 
 		plan := dj.BuildMixPlanWithStrategy(dj.DeckA, metaA, metaB, dj.StrategyMashup)
 		plan.TriggerTime = metaA.CueInForStrategy(dj.StrategyMashup) + 500*time.Millisecond
-		plan.TransitionBars = 4 // keep test fast (~7.7s of audio)
-		plan.BeatSwapProgress = 0.65
+		plan.TransitionBars = 4 // keep test fast (~8.8s total with post-drop lock)
+		plan.BeatSwapProgress = 0.88
 		mixer.ArmMixPlan(&plan)
 
 		sawVocalOverlay := false
-		sawBeatPhasedIn := false
+		sawSharpDrop := false
 		sawCompleted := false
 
 		maxBlocks := (14 * DefaultSampleRate) / mixerBlockFrames
@@ -453,14 +463,15 @@ func TestAudioMixerMashupAndKeepTheBeatTransitions(t *testing.T) {
 			mixer.RenderBlock(mixerBlockFrames)
 			tel := mixer.Telemetry()
 			if tel.State == dj.StateMixing {
-				if tel.MixProgress >= 0.30 && tel.MixProgress <= 0.50 {
-					if tel.DeckA.EQ.Low >= 0.99 && tel.DeckB.EQ.Low == 0 && tel.DeckB.EQ.Mid >= 0.85 && tel.DeckA.EQ.Mid <= 0.70 {
+				if tel.MixProgress >= 0.30 && tel.MixProgress <= 0.70 {
+					if tel.DeckA.EQ.Low >= 0.99 && tel.DeckA.EQ.Mid <= 0.20 && tel.DeckB.EQ.Low == 0 && tel.DeckB.EQ.Mid >= 1.05 {
 						sawVocalOverlay = true
 					}
 				}
-				if tel.MixProgress >= 0.80 {
-					if tel.DeckA.EQ.Low == 0 && tel.DeckB.EQ.Low >= 0.99 {
-						sawBeatPhasedIn = true
+				if tel.MixProgress >= 0.92 {
+					if tel.DeckA.EQ.Low == 0 && tel.DeckA.EQ.Mid == 0 && tel.DeckA.EQ.High == 0 &&
+						tel.DeckB.EQ.Low >= 0.99 && tel.DeckB.EQ.Mid >= 0.99 && tel.DeckB.EQ.High >= 0.99 {
+						sawSharpDrop = true
 					}
 				}
 			}
@@ -471,10 +482,10 @@ func TestAudioMixerMashupAndKeepTheBeatTransitions(t *testing.T) {
 		}
 
 		if !sawVocalOverlay {
-			t.Errorf("expected Mashup vocal overlay stage (DeckA Low=1/Mid ducked, DeckB Low=0/Mid>=0.85)")
+			t.Errorf("expected Mashup vocal overlay stage (DeckA Low=1/Mid carved, DeckB Low=0/Mid>=1.05)")
 		}
-		if !sawBeatPhasedIn {
-			t.Errorf("expected Mashup beat phase-in stage (DeckA Low=0, DeckB Low=1)")
+		if !sawSharpDrop {
+			t.Errorf("expected Mashup sharp drop stage (DeckA 0/0/0, DeckB 1/1/1 after BeatSwapProgress)")
 		}
 		if !sawCompleted {
 			t.Fatalf("expected Mashup transition to complete and activate Deck B")

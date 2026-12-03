@@ -177,14 +177,15 @@ func ComputeTransitionEQ(strategy dj.CueStrategy, progress float64, beatSwapProg
 	return ComputeBassSwapEQ(progress)
 }
 
-// ComputeMashupEQ calculates 3-band isolator gains for a DJ vocal/melody mashup transition:
-//   - Stage 1 [0 .. swapStart]: keeps outgoing track's full beat/low-end (Low=1.0) while
-//     carving outgoing mids (1.0 -> 0.28) to create vocal headroom; cuts incoming bass completely
-//     (Low=0.0) while bringing incoming voice/melody (Mid -> 1.0, High -> 0.90) on top.
-//   - Stage 2 [swapStart .. swapEnd]: phases outgoing beat out (Low 1.0 -> 0.0) and incoming beat
-//     in (Low 0.0 -> 1.0) right at beatSwapProgress (aligned to incoming BeatCueIn / phrase boundary).
-//   - Stage 3 [swapEnd .. 1.0]: completes the phase by fading out remaining outgoing mid/high
-//     while locking incoming track at full unity (1.0, 1.0, 1.0).
+// ComputeMashupEQ calculates snappy 3-band isolator gains for a DJ vocal/melody mashup drop:
+//   - Entry [0 .. entryEnd] (~first 2 beats): outgoing holds full beat (Low=1.0) while carving
+//     mids (1.0 -> 0.12) and tightening highs (1.0 -> 0.42); incoming cuts bass (Low=0.0) and
+//     brings voice/melody (Mid -> 1.12, High -> 0.90) crisply on top.
+//   - Mashup Hold [entryEnd .. swapStart]: holds cleanly without mushy full-channel crossfading.
+//   - Sharp Shift [swapStart .. swapEnd] (~3% width, ~250-350ms click-free cosine): kills outgoing
+//     bass, mids, and highs together (Low/Mid/High -> 0.0) while incoming beat, bass, and highs
+//     kick in immediately (Low -> 1.0, Mid -> 1.0, High -> 1.0) right on the section downbeat.
+//   - Lock [swapEnd .. 1.0]: outgoing silent (0, 0, 0), incoming full unity (1, 1, 1).
 func ComputeMashupEQ(progress float64, beatSwapProgress float64) (outEQ dj.EQBandLevels, inEQ dj.EQBandLevels) {
 	if progress < 0 {
 		progress = 0
@@ -194,56 +195,83 @@ func ComputeMashupEQ(progress float64, beatSwapProgress float64) (outEQ dj.EQBan
 
 	swap := beatSwapProgress
 	if swap <= 0 {
-		swap = 0.65
+		swap = 0.88
 	}
-	if swap < 0.35 {
-		swap = 0.35
-	} else if swap > 0.82 {
-		swap = 0.82
+	if swap < 0.40 {
+		swap = 0.40
+	} else if swap > 0.95 {
+		swap = 0.95
 	}
 
-	const halfWidth = 0.08
+	// Snappy ~3% total transition width (~250-350ms): instant DJ kill-switch punch without clicks.
+	const halfWidth = 0.015
 	swapStart := swap - halfWidth
 	swapEnd := swap + halfWidth
-	if swapStart < 0.15 {
-		swapStart = 0.15
+	if swapStart < 0.25 {
+		swapStart = 0.25
 	}
-	if swapEnd > 0.92 {
-		swapEnd = 0.92
+	if swapEnd > 0.985 {
+		swapEnd = 0.985
 	}
+
+	// Crisp ~2-beat vocal/melody overlay entry, then steady locked mashup until the sharp drop.
+	entryEnd := math.Min(swapStart*0.35, 0.14)
+	if entryEnd < 0.04 {
+		entryEnd = 0.04
+	}
+
+	const (
+		holdOutMid  = 0.12
+		holdOutHigh = 0.42
+		holdInMid   = 1.12
+		holdInHigh  = 0.90
+	)
 
 	var outLow, outMid, outHigh float64
 	var inLow, inMid, inHigh float64
 
 	switch {
-	case progress <= swapStart:
-		// Stage 1: Mashup layer — outgoing beat drives the floor while incoming voice/melody rides on top.
-		m := progress / swapStart
+	case progress <= entryEnd:
+		// Crisp entry into vocal-over-beat mashup.
+		u := progress / entryEnd
+		c := math.Cos(u * (math.Pi / 2.0))
+		s := math.Sin(u * (math.Pi / 2.0))
 		outLow = 1.0
-		outMid = 0.18 + 0.82*math.Cos(m*(math.Pi/2.0))
-		outHigh = 0.45 + 0.55*math.Cos(m*(math.Pi/2.0))
+		outMid = holdOutMid + (1.0-holdOutMid)*c
+		outHigh = holdOutHigh + (1.0-holdOutHigh)*c
 
 		inLow = 0.0
-		inMid = 1.10 * math.Sin(math.Min(1.0, m*1.45)*(math.Pi/2.0))
-		inHigh = 0.95 * math.Sin(math.Min(1.0, m*1.30)*(math.Pi/2.0))
+		inMid = holdInMid * s
+		inHigh = holdInHigh * s
+
+	case progress <= swapStart:
+		// Locked mashup hold: outgoing beat drives the floor while incoming voice/melody rides clean on top.
+		outLow = 1.0
+		outMid = holdOutMid
+		outHigh = holdOutHigh
+
+		inLow = 0.0
+		inMid = holdInMid
+		inHigh = holdInHigh
 
 	case progress <= swapEnd:
-		// Stage 2: Beat phase-in — smoothly swap low-end beat at the aligned drop/section.
+		// Sharp aligned shift: outgoing bass/mids/highs cut to zero as incoming beat & highs drop immediately.
 		t := (progress - swapStart) / (swapEnd - swapStart)
-		outLow = math.Cos(t * (math.Pi / 2.0))
-		outMid = 0.18 - 0.10*t
-		outHigh = 0.45 - 0.25*t
+		c := math.Cos(t * (math.Pi / 2.0))
+		s := math.Sin(t * (math.Pi / 2.0))
+		outLow = c
+		outMid = holdOutMid * c
+		outHigh = holdOutHigh * c
 
-		inLow = math.Sin(t * (math.Pi / 2.0))
-		inMid = 1.10 - 0.10*t
-		inHigh = 0.95 + 0.05*t
+		inLow = s
+		inMid = holdInMid - (holdInMid-1.0)*s
+		inHigh = holdInHigh + (1.0-holdInHigh)*s
 
 	default:
-		// Stage 3: Complete phase — outgoing fades cleanly to silence, incoming holds full unity.
-		e := (progress - swapEnd) / (1.0 - swapEnd)
+		// Post-drop lock: outgoing completely cut, incoming at full unity.
 		outLow = 0.0
-		outMid = 0.08 * math.Cos(e*(math.Pi/2.0))
-		outHigh = 0.20 * math.Cos(e*(math.Pi/2.0))
+		outMid = 0.0
+		outHigh = 0.0
 
 		inLow = 1.0
 		inMid = 1.0

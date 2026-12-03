@@ -622,7 +622,7 @@ func TestControllerSetStrategyLiveRearmsStandby(t *testing.T) {
 	if snap.CurrentPlan.IncomingStart >= 14*time.Second {
 		t.Fatalf("expected Mashup IncomingStart < BeatCueIn(14s), got %v", snap.CurrentPlan.IncomingStart)
 	}
-	if snap.CurrentPlan.BeatSwapProgress < 0.40 || snap.CurrentPlan.BeatSwapProgress > 0.80 {
-		t.Fatalf("expected Mashup BeatSwapProgress in [0.40, 0.80], got %.3f", snap.CurrentPlan.BeatSwapProgress)
+	if snap.CurrentPlan.BeatSwapProgress < 0.84 || snap.CurrentPlan.BeatSwapProgress > 0.94 {
+		t.Fatalf("expected Mashup BeatSwapProgress in [0.84, 0.94], got %.3f", snap.CurrentPlan.BeatSwapProgress)
 	}
 }

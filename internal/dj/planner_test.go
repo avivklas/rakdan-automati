@@ -142,24 +142,23 @@ func TestBuildMixPlanWithStrategies(t *testing.T) {
 		t.Errorf("KeepTheBeat TriggerTime=%v should complete around BeatCueOut=%v", ktb.TriggerTime, out.BeatCueOut)
 	}
 
-	// 3. Mashup with vocal lead-in cues incoming BEFORE BeatCueIn so vocals mash over outgoing beat
-	// and incoming beat drops right at BeatSwapProgress!
+	// 3. Snappy Mashup with vocal lead-in overlays 4 bars (8s at 120 BPM) of vocals over outgoing beat
+	// so incoming's beat kicks in immediately at outgoing's BeatCueOut via a sharp drop (~0.89 BeatSwapProgress).
 	mash := BuildMixPlanWithStrategy(DeckA, out, in, StrategyMashup)
 	if mash.Strategy != StrategyMashup {
 		t.Errorf("expected StrategyMashup, got %q", mash.Strategy)
 	}
-	if mash.TransitionBars != 12 {
-		t.Errorf("expected 12-bar mashup on full-length tracks, got %d bars", mash.TransitionBars)
+	if mash.TransitionBars != 4 {
+		t.Errorf("expected snappy 4-bar mashup on 12s vocal lead-in, got %d bars", mash.TransitionBars)
 	}
-	if mash.IncomingStart >= in.BeatCueIn {
-		t.Errorf("expected Mashup IncomingStart (%v) < BeatCueIn (%v) to layer vocal intro over outgoing beat", mash.IncomingStart, in.BeatCueIn)
+	if mash.IncomingStart != 4*time.Second {
+		t.Errorf("expected Mashup IncomingStart=4s (BeatCueIn 12s - 4 bars/8s), got %v", mash.IncomingStart)
 	}
-	if mash.BeatSwapProgress < 0.40 || mash.BeatSwapProgress > 0.80 {
-		t.Errorf("expected Mashup BeatSwapProgress in [0.40, 0.80], got %.3f", mash.BeatSwapProgress)
+	if mash.TriggerTime+8*time.Second != out.BeatCueOut {
+		t.Errorf("expected Mashup sharp drop TriggerTime(%v)+8s to land on BeatCueOut(%v)", mash.TriggerTime, out.BeatCueOut)
 	}
-	// At 120 BPM, 12 bars = 48 beats = 24s; 12s vocal lead-in = 24 beats -> BeatSwapProgress = 24/48 = 0.50!
-	if mash.IncomingStart != 0 || mash.BeatSwapProgress != 0.50 {
-		t.Errorf("expected exact bar-aligned mashup start=0s & BeatSwapProgress=0.50, got start=%v swap=%.3f", mash.IncomingStart, mash.BeatSwapProgress)
+	if mash.BeatSwapProgress < 0.84 || mash.BeatSwapProgress > 0.94 {
+		t.Errorf("expected snappy Mashup BeatSwapProgress in [0.84, 0.94], got %.3f", mash.BeatSwapProgress)
 	}
 
 	// 4. Mashup when incoming has NO vocal intro (beat starts immediately at BeatCueIn):
@@ -169,8 +168,8 @@ func TestBuildMixPlanWithStrategies(t *testing.T) {
 	if mashNoLead.IncomingStart != inNoLead.BeatCueIn {
 		t.Errorf("expected Mashup without melody lead-in to start at BeatCueIn=%v, got %v", inNoLead.BeatCueIn, mashNoLead.IncomingStart)
 	}
-	if mashNoLead.BeatSwapProgress != 0.65 {
-		t.Errorf("expected default Mashup BeatSwapProgress=0.65 without lead-in, got %.3f", mashNoLead.BeatSwapProgress)
+	if mashNoLead.BeatSwapProgress < 0.84 || mashNoLead.BeatSwapProgress > 0.94 {
+		t.Errorf("expected snappy Mashup BeatSwapProgress in [0.84, 0.94] without lead-in, got %.3f", mashNoLead.BeatSwapProgress)
 	}
 }
 

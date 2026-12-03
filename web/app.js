@@ -577,10 +577,10 @@
       const pct = Math.round(prog * 100);
       const planStrat = plan.strategy || strategy;
       if (planStrat === "mashup") {
-        const swap = plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.65;
+        const swap = plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.88;
         const swapPct = Math.round(swap * 100);
-        const phase = prog < swap - 0.08 ? "VOX OVER BEAT" : prog <= swap + 0.08 ? "PHASING BEAT" : "LOCKING IN";
-        $("mix-plan-summary").textContent = `MASHUP ${pct}% · ${phase} · BEAT SWAP @ ${swapPct}%${harmonicTag}`;
+        const phase = prog < swap - 0.02 ? "VOX OVER BEAT" : prog <= swap + 0.02 ? "SHARP DROP" : "LOCKED IN";
+        $("mix-plan-summary").textContent = `MASHUP ${pct}% · ${phase} · DROP @ ${swapPct}%${harmonicTag}`;
       } else if (planStrat === "keep_the_beat") {
         $("mix-plan-summary").textContent = `BEAT MIX ${pct}% · ${plan.transition_bars} BARS${harmonicTag} · BASS SWAP @ 50%`;
       } else {
@@ -589,8 +589,7 @@
     } else if (plan) {
       const planStrat = plan.strategy || strategy;
       if (planStrat === "mashup") {
-        const swapPct = Math.round((plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.65) * 100);
-        $("mix-plan-summary").textContent = `ARMED MASHUP @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · BEAT SWAP ${swapPct}%`;
+        $("mix-plan-summary").textContent = `ARMED MASHUP @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · SHARP DROP`;
       } else if (planStrat === "keep_the_beat") {
         $("mix-plan-summary").textContent = `ARMED BEAT MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
       } else {

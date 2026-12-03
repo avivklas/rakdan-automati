@@ -89,20 +89,37 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 		exitPoint = outgoing.Duration - 4*time.Second
 	}
 
+	inBeatStart := incoming.CueInForStrategy(StrategyKeepTheBeat)
+	availLeadBeats := 0.0
+	if inBeatStart > incoming.MelodyCueIn {
+		availLeadBeats = (inBeatStart - incoming.MelodyCueIn).Seconds() / inBeatSec
+	}
+
 	// Select transition phrase length based on strategy, track durations, and harmonic bar cycle.
 	bars := 4
 	switch strategy {
 	case StrategyMashup:
-		if outgoing.Duration >= 90*time.Second && incoming.Duration >= 90*time.Second {
-			bars = 12
-		} else if ratioOut == 3 {
-			bars = 6
-		} else {
+		// Snappy club mashup: 4 bars (~8s) by default, 8 bars when a full 8-bar vocal intro exists
+		// on full-length tracks, or 6 bars for 3-bar harmonic cycles (4:3 / 2:3) to keep bar downbeats locked.
+		if ratioOut == 3 {
+			if availLeadBeats >= 10.5*ratio && availLeadBeats < 22.5*ratio {
+				bars = 3
+			} else {
+				bars = 6
+			}
+		} else if outgoing.Duration >= 90*time.Second && incoming.Duration >= 90*time.Second && availLeadBeats >= 28.0*ratio {
 			bars = 8
+		} else {
+			bars = 4
 		}
-		// Ensure the mashup transition fits comfortably inside the outgoing track's beat window.
+		// If incoming has a clean 2-bar vocal lead-in shorter than 4 bars (and 1:1/even ratio),
+		// stay snappy at 2 bars so the beat drop hits right at BeatCueIn.
+		if ratioOut != 3 && availLeadBeats >= 7.0*ratio && availLeadBeats < 14.5*ratio {
+			bars = 2
+		}
+		// Ensure the mashup overlay fits comfortably inside the outgoing track's beat window.
 		playable := exitPoint - outStart - 6*time.Second
-		minBars := 4
+		minBars := 2
 		if ratioOut == 3 {
 			minBars = 3
 		}
@@ -112,20 +129,16 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 				break
 			}
 			if ratioOut == 3 {
-				if bars > 9 {
-					bars = 9
-				} else if bars > 6 {
+				if bars > 6 {
 					bars = 6
 				} else {
 					bars = 3
 				}
 			} else {
-				if bars > 8 {
-					bars = 8
-				} else if bars > 6 {
-					bars = 6
-				} else {
+				if bars > 4 {
 					bars = 4
+				} else {
+					bars = 2
 				}
 			}
 		}
@@ -145,7 +158,7 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 
 	transDur := time.Duration(float64(bars*4) * (60.0 / avgOutBPM) * float64(time.Second))
 
-	// Trigger mix so the crossfade completes right as the outgoing track hits exitPoint.
+	// Trigger mix so the crossfade (or Mashup sharp beat drop) hits right as outgoing reaches exitPoint.
 	trigger := exitPoint - transDur
 	minTrigger := outStart + 6*time.Second
 	if trigger < minTrigger {
@@ -174,39 +187,31 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 	beatSwapProgress := 0.50
 
 	if strategy == StrategyMashup {
-		inBeatStart := incoming.CueInForStrategy(StrategyKeepTheBeat)
 		inStart = inBeatStart
-		beatSwapProgress = 0.65
+		inMashupBeats := float64(bars*4) * ratio
 
-		if inBeatStart > incoming.MelodyCueIn {
-			availLeadSec := (inBeatStart - incoming.MelodyCueIn).Seconds()
-			rawLeadBeats := math.Round(availLeadSec / inBeatSec)
-			// Total incoming beats elapsed during the transition accounts for harmonic beat ratio.
-			inTotalBeats := float64(bars*4) * ratio
-			maxLeadBeats := math.Floor(inTotalBeats * 0.75)
-			if maxLeadBeats >= 4 {
-				maxLeadBeats = math.Floor(maxLeadBeats/4.0) * 4.0
+		// When incoming has a vocal/melody intro before BeatCueIn, cue it exactly inMashupBeats
+		// prior to BeatCueIn so incoming's beat kicks in RIGHT at the end of outgoing's section!
+		if availLeadBeats >= inMashupBeats-1.5 && inMashupBeats >= 4.0 {
+			leadDur := time.Duration(inMashupBeats * inBeatSec * float64(time.Second))
+			candStart := inBeatStart - leadDur
+			if candStart < 0 {
+				candStart = 0
 			}
-			if rawLeadBeats >= 2 && maxLeadBeats >= 2 {
-				leadBeats := math.Min(rawLeadBeats, maxLeadBeats)
-				if leadBeats >= 4 {
-					leadBeats = math.Floor(leadBeats/4.0) * 4.0
-				}
-				leadDur := time.Duration(leadBeats * inBeatSec * float64(time.Second))
-				candStart := inBeatStart - leadDur
-				if candStart < 0 {
-					candStart = 0
-				}
-				inStart = candStart
-				p := progressForBeatFraction(leadBeats/inTotalBeats, outBPM, outEndBPM)
-				if p < 0.40 {
-					p = 0.40
-				} else if p > 0.80 {
-					p = 0.80
-				}
-				beatSwapProgress = math.Round(p*1000) / 1000
-			}
+			inStart = candStart
 		}
+
+		// Short 2-beat post-drop lock tail after the sharp shift (~0.88-0.93 BeatSwapProgress).
+		const tailBeats = 2.0
+		mashupSec := float64(bars*4) * (60.0 / avgOutBPM)
+		tailSec := tailBeats * (60.0 / outEndBPM)
+		p := mashupSec / (mashupSec + tailSec)
+		if p < 0.84 {
+			p = 0.84
+		} else if p > 0.94 {
+			p = 0.94
+		}
+		beatSwapProgress = math.Round(p*1000) / 1000
 	}
 
 	return MixPlan{
@@ -223,34 +228,6 @@ func BuildMixPlanWithStrategy(outDeck DeckID, outgoing, incoming TrackMetadata, 
 		BeatRatioIn:      ratioIn,
 		BeatRatioOut:     ratioOut,
 	}
-}
-
-// progressForBeatFraction solves for wall-clock transition progress p in [0, 1] at which
-// targetFrac of the transition's total beats have elapsed under a linear BPM ramp from outBPM to inBPM.
-func progressForBeatFraction(targetFrac, outBPM, inBPM float64) float64 {
-	if targetFrac <= 0 {
-		return 0
-	}
-	if targetFrac >= 1 {
-		return 1
-	}
-	d := inBPM - outBPM
-	avg := 0.5 * (outBPM + inBPM)
-	if math.Abs(d) < 1e-6 || avg <= 0 {
-		return targetFrac
-	}
-	disc := outBPM*outBPM + 2.0*d*targetFrac*avg
-	if disc < 0 {
-		return targetFrac
-	}
-	p := (-outBPM + math.Sqrt(disc)) / d
-	if p < 0 {
-		return 0
-	}
-	if p > 1 {
-		return 1
-	}
-	return p
 }
 
 // CamelotDistance returns the harmonic compatibility distance between two Camelot keys

@@ -450,6 +450,17 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 	outEndBPM := inBPM / beatRatio
 	avgOutBPM := 0.5 * (outBPM + outEndBPM)
 	plannedTransSec := float64(bars*4) * (60.0 / avgOutBPM)
+	if plan.Strategy == dj.StrategyMashup {
+		swap := plan.BeatSwapProgress
+		if swap <= 0 {
+			swap = 0.88
+			plan.BeatSwapProgress = swap
+		}
+		if swap >= 0.40 && swap <= 0.96 {
+			// [0 .. swap] spans the exact mashup phrase (bars*4 outgoing beats), followed by the brief post-drop lock.
+			plannedTransSec = plannedTransSec / swap
+		}
+	}
 	transSec := plannedTransSec
 
 	// Clamp transition duration to remaining audio on outgoing deck so we never run dry mid-fade.
@@ -462,10 +473,10 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		transSec = math.Max(2.0, inRemainSec-1.0)
 	}
 
-	// If transition was shortened (e.g. late Mix Now), keep mashup beat-swap inside safe bounds.
+	// If transition was shortened (e.g. late Mix Now), keep mashup sharp drop inside safe bounds.
 	if plan.Strategy == dj.StrategyMashup && transSec < plannedTransSec*0.85 {
-		if plan.BeatSwapProgress > 0.70 || plan.BeatSwapProgress <= 0 {
-			plan.BeatSwapProgress = 0.60
+		if plan.BeatSwapProgress > 0.88 || plan.BeatSwapProgress <= 0 {
+			plan.BeatSwapProgress = 0.84
 		}
 	}
 
@@ -600,7 +611,29 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 					r = 1.0
 				}
 				outEndBPM := tr.inNaturalBPM / r
-				curOutBPM := tr.outNaturalBPM + (outEndBPM-tr.outNaturalBPM)*prog
+				tempoProg := prog
+				xfadePos := prog
+				if tr.plan.Strategy == dj.StrategyMashup {
+					swap := tr.plan.BeatSwapProgress
+					if swap <= 0 {
+						swap = 0.88
+					}
+					if swap > 0.15 {
+						tempoProg = math.Min(1.0, prog/swap)
+					}
+					// Mirror the snappy DJ switch visually on the crossfader.
+					const hw = 0.015
+					switch {
+					case prog < swap-hw:
+						xfadePos = 0.45 * math.Min(1.0, prog/0.14)
+					case prog <= swap+hw:
+						t := (prog - (swap - hw)) / (2.0 * hw)
+						xfadePos = 0.45 + 0.55*t
+					default:
+						xfadePos = 1.0
+					}
+				}
+				curOutBPM := tr.outNaturalBPM + (outEndBPM-tr.outNaturalBPM)*tempoProg
 				outDeck := m.deckLocked(tr.outDeck)
 				inDeck := m.deckLocked(tr.inDeck)
 				outDeck.tempoRatio = clampTempoRatio(curOutBPM / tr.outNaturalBPM)
@@ -611,9 +644,9 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 				inDeck.eq = inEQ
 
 				if tr.outDeck == dj.DeckA {
-					m.crossfader = prog
+					m.crossfader = xfadePos
 				} else {
-					m.crossfader = 1.0 - prog
+					m.crossfader = 1.0 - xfadePos
 				}
 				tr.elapsedFrames++
 			}
