@@ -654,3 +654,314 @@ func TestAudioMixerHarmonicBeatTransitionLargeBPMGap(t *testing.T) {
 		t.Fatalf("expected harmonic 3:4 transition to complete and promote Deck B")
 	}
 }
+
+func makeSilentStereoBuf(durationSec float64, sampleRate int) *Buffer {
+	frames := int(math.Round(durationSec * float64(sampleRate)))
+	buf := NewBuffer(sampleRate, 2, frames)
+	for i := 0; i < frames; i++ {
+		v := float32(0.15 * math.Sin(2.0*math.Pi*220.0*float64(i)/float64(sampleRate)))
+		buf.Samples[i*2] = v
+		buf.Samples[i*2+1] = v
+	}
+	return buf
+}
+
+func TestAudioMixerTempoRateLimitNeverExceedsCapAndSettlesSmoothly(t *testing.T) {
+	// Worst-case manual TriggerMixNow on a large +10% BPM gap (120 -> 132 BPM) with ZERO pre-ramp:
+	// Pitch/tempo slew MUST NEVER exceed dj.MaxTempoSlewPerSec before, during, across transition end,
+	// or during post-transition settle, and Deck B must eventually glide smoothly all the way to 1.000.
+	bufA := makeSilentStereoBuf(80, DefaultSampleRate)
+	bufB := makeSilentStereoBuf(80, DefaultSampleRate)
+
+	melHigh := make([]float64, 80)
+	for i := range melHigh {
+		melHigh[i] = 0.85
+	}
+	metaA := dj.TrackMetadata{
+		ID: "a-120", BPM: 120.0, Duration: 80 * time.Second,
+		OptimalCueIn: 4 * time.Second, OptimalCueOut: 72 * time.Second,
+		MelodyCurve: melHigh,
+	}
+	metaB := dj.TrackMetadata{
+		ID: "b-132", BPM: 132.0, Duration: 80 * time.Second,
+		OptimalCueIn: 4 * time.Second, OptimalCueOut: 72 * time.Second,
+		MelodyCurve: melHigh,
+	}
+
+	mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
+	mixer.LoadDeck(dj.DeckA, metaA, bufA, 4*time.Second, true)
+	mixer.LoadDeck(dj.DeckB, metaB, bufB, 4*time.Second, false)
+
+	plan := dj.MixPlan{
+		OutgoingTrackID: metaA.ID,
+		IncomingTrackID: metaB.ID,
+		OutgoingDeck:    dj.DeckA,
+		IncomingDeck:    dj.DeckB,
+		Strategy:        dj.StrategyConservative,
+		TriggerTime:     40 * time.Second,
+		IncomingStart:   4 * time.Second,
+		TargetBPM:       120.0,
+		TransitionBars:  4, // snappy 4-bar (~8s) transition
+	}
+	mixer.ArmMixPlan(&plan)
+	if !mixer.TriggerMixNow() {
+		t.Fatalf("TriggerMixNow failed")
+	}
+
+	blockDt := float64(mixerBlockFrames) / float64(DefaultSampleRate)
+	prevRatioA := mixer.deckA.tempoRatio
+	prevRatioB := mixer.deckB.tempoRatio
+
+	sawMixing := false
+	sawCompleted := false
+	ratioAtComplete := 0.0
+
+	// Render 70 seconds total (~8s transition + ~62s post-transition settle at vocal-safe 0.16%/s).
+	totalBlocks := (70 * DefaultSampleRate) / mixerBlockFrames
+	for i := 0; i < totalBlocks; i++ {
+		mixer.RenderBlock(mixerBlockFrames)
+		tel := mixer.Telemetry()
+
+		curA := mixer.deckA.tempoRatio
+		curB := mixer.deckB.tempoRatio
+
+		if tel.State == dj.StateMixing {
+			sawMixing = true
+			// Both decks MUST stay beatmatched throughout the transition.
+			if math.Abs(tel.DeckA.EffectiveBPM-tel.DeckB.EffectiveBPM) > 0.25 {
+				t.Fatalf("block %d: decks drifted out of sync during rate-limited mix: A=%.2f B=%.2f",
+					i, tel.DeckA.EffectiveBPM, tel.DeckB.EffectiveBPM)
+			}
+			// Check instantaneous slew rate on both playing decks.
+			rateA := math.Abs(math.Log(curA/prevRatioA)) / blockDt
+			rateB := math.Abs(math.Log(curB/prevRatioB)) / blockDt
+			if rateA > dj.MaxTempoSlewPerSec*1.03 || rateB > dj.MaxTempoSlewPerSec*1.03 {
+				t.Fatalf("block %d: tempo slew exceeded MaxTempoSlewPerSec (%.5f/s): rateA=%.5f/s rateB=%.5f/s",
+					i, dj.MaxTempoSlewPerSec, rateA, rateB)
+			}
+			// With prominent vocals (MelodyCurve=0.85), slew must stay at MelodyTempoSlewPerSec!
+			if rateB > dj.MelodyTempoSlewPerSec*1.05 {
+				t.Fatalf("block %d: vocal transition slew %.5f/s exceeded MelodyTempoSlewPerSec (%.5f/s)",
+					i, rateB, dj.MelodyTempoSlewPerSec)
+			}
+		} else if sawMixing && !sawCompleted {
+			sawCompleted = true
+			ratioAtComplete = curB
+			// Must NOT snap to 1.0 at transition completion!
+			jumpB := math.Abs(math.Log(curB/prevRatioB)) / blockDt
+			if jumpB > dj.MaxTempoSlewPerSec*1.05 {
+				t.Fatalf("block %d: tempo snapped across finishTransitionLocked: prev=%.5f cur=%.5f (rate=%.5f/s)",
+					i, prevRatioB, curB, jumpB)
+			}
+			if curB >= 0.98 {
+				t.Fatalf("expected Deck B to still be settling smoothly after short 4-bar 10%% jump, got ratio=%.4f", curB)
+			}
+		} else if sawCompleted {
+			// Post-transition settle must also strictly obey the vocal-safe rate limit!
+			rateB := math.Abs(math.Log(curB/prevRatioB)) / blockDt
+			if rateB > dj.MelodyTempoSlewPerSec*1.05 {
+				t.Fatalf("block %d: post-transition settle slew %.5f/s exceeded MelodyTempoSlewPerSec (%.5f/s)",
+					i, rateB, dj.MelodyTempoSlewPerSec)
+			}
+		}
+
+		prevRatioA = curA
+		prevRatioB = curB
+	}
+
+	if !sawMixing || !sawCompleted {
+		t.Fatalf("expected transition to run and complete (sawMixing=%v sawCompleted=%v)", sawMixing, sawCompleted)
+	}
+	// After 62s of vocal-safe settling (62 * 0.16% = ~9.9%), Deck B must have arrived cleanly at 1.000!
+	if math.Abs(mixer.deckB.tempoRatio-1.0) > 0.005 {
+		t.Fatalf("expected Deck B to settle smoothly back to 1.000 (from %.4f at finish), got %.4f",
+			ratioAtComplete, mixer.deckB.tempoRatio)
+	}
+}
+
+func TestAudioMixerMelodyAwareSlewIsSlowerDuringVocals(t *testing.T) {
+	runShift := func(melVal float64) float64 {
+		bufA := makeSilentStereoBuf(30, DefaultSampleRate)
+		bufB := makeSilentStereoBuf(30, DefaultSampleRate)
+		mel := make([]float64, 30)
+		for i := range mel {
+			mel[i] = melVal
+		}
+		metaA := dj.TrackMetadata{ID: "a", BPM: 120, Duration: 30 * time.Second, MelodyCurve: mel}
+		metaB := dj.TrackMetadata{ID: "b", BPM: 130, Duration: 30 * time.Second, MelodyCurve: mel}
+
+		mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
+		mixer.LoadDeck(dj.DeckA, metaA, bufA, 2*time.Second, true)
+		mixer.LoadDeck(dj.DeckB, metaB, bufB, 2*time.Second, false)
+		plan := dj.MixPlan{
+			OutgoingTrackID: "a", IncomingTrackID: "b",
+			OutgoingDeck: dj.DeckA, IncomingDeck: dj.DeckB,
+			Strategy: dj.StrategyKeepTheBeat, TriggerTime: 20 * time.Second,
+			IncomingStart: 2 * time.Second, TargetBPM: 120, TransitionBars: 4,
+		}
+		mixer.ArmMixPlan(&plan)
+		mixer.TriggerMixNow()
+
+		startRatio := mixer.deckB.tempoRatio
+		// Render 4 seconds of active transition.
+		blocks := (4 * DefaultSampleRate) / mixerBlockFrames
+		for i := 0; i < blocks; i++ {
+			mixer.RenderBlock(mixerBlockFrames)
+		}
+		endRatio := mixer.deckB.tempoRatio
+		return math.Abs(math.Log(endRatio/startRatio)) / 4.0
+	}
+
+	drumRate := runShift(0.0)
+	vocalRate := runShift(0.95)
+
+	if math.Abs(drumRate-dj.MaxTempoSlewPerSec) > 0.0003 {
+		t.Errorf("expected pure-drum slew rate near MaxTempoSlewPerSec (%.5f/s), got %.5f/s", dj.MaxTempoSlewPerSec, drumRate)
+	}
+	if math.Abs(vocalRate-dj.MelodyTempoSlewPerSec) > 0.0003 {
+		t.Errorf("expected strong-vocal slew rate near MelodyTempoSlewPerSec (%.5f/s), got %.5f/s", dj.MelodyTempoSlewPerSec, vocalRate)
+	}
+	if vocalRate >= drumRate {
+		t.Errorf("expected vocal slew rate (%.5f/s) to be strictly slower than drum-only slew rate (%.5f/s)", vocalRate, drumRate)
+	}
+}
+
+func TestAudioMixerPreRampAlignsBeforeSnappyTransition(t *testing.T) {
+	// 122 -> 128 BPM (+4.9%) with 36s of runway before TriggerTime (PreRampLeadDuration ≈ 31s):
+	// Deck A stays at 1.000 early in the track, then glides imperceptibly inside the lead window
+	// so Deck B enters virtually at 1.000x natural pitch when the snappy mix starts!
+	bufA := makeSilentStereoBuf(70, DefaultSampleRate)
+	bufB := makeSilentStereoBuf(70, DefaultSampleRate)
+
+	mel := make([]float64, 70)
+	for i := range mel {
+		mel[i] = 0.20 // light melody -> ~0.27%/s slew
+	}
+	metaA := dj.TrackMetadata{ID: "a-122", BPM: 122.0, Duration: 70 * time.Second, MelodyCurve: mel}
+	metaB := dj.TrackMetadata{ID: "b-128", BPM: 128.0, Duration: 70 * time.Second, MelodyCurve: mel}
+
+	mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
+	mixer.LoadDeck(dj.DeckA, metaA, bufA, 4*time.Second, true)
+	mixer.LoadDeck(dj.DeckB, metaB, bufB, 4*time.Second, false)
+
+	plan := dj.MixPlan{
+		OutgoingTrackID: metaA.ID,
+		IncomingTrackID: metaB.ID,
+		OutgoingDeck:    dj.DeckA,
+		IncomingDeck:    dj.DeckB,
+		Strategy:        dj.StrategyKeepTheBeat,
+		TriggerTime:     40 * time.Second, // 36s runway from 4s (> ~31s pre-ramp lead)
+		IncomingStart:   4 * time.Second,
+		TargetBPM:       122.0,
+		TransitionBars:  4,
+	}
+	mixer.ArmMixPlan(&plan)
+
+	blockDt := float64(mixerBlockFrames) / float64(DefaultSampleRate)
+	prevRatioA := mixer.deckA.tempoRatio
+	stayedUnityEarly := true
+	inEntryRatio := 0.0
+	sawMixing := false
+	sawCompleted := false
+
+	totalBlocks := (55 * DefaultSampleRate) / mixerBlockFrames
+	for i := 0; i < totalBlocks; i++ {
+		mixer.RenderBlock(mixerBlockFrames)
+		tel := mixer.Telemetry()
+		curA := mixer.deckA.tempoRatio
+
+		if !sawMixing {
+			if tel.DeckA.Position < 7*time.Second && math.Abs(curA-1.0) > 1e-4 {
+				stayedUnityEarly = false
+			}
+			rateA := math.Abs(math.Log(curA/prevRatioA)) / blockDt
+			if rateA > dj.MaxTempoSlewPerSec*1.03 {
+				t.Fatalf("pre-ramp block %d exceeded MaxTempoSlewPerSec: %.5f/s", i, rateA)
+			}
+		}
+		if tel.State == dj.StateMixing && !sawMixing {
+			sawMixing = true
+			inEntryRatio = mixer.deckB.tempoRatio
+		}
+		if sawMixing && tel.State == dj.StatePlaying && tel.ActiveDeck == dj.DeckB {
+			sawCompleted = true
+			break
+		}
+		prevRatioA = curA
+	}
+
+	if !stayedUnityEarly {
+		t.Errorf("expected Deck A to stay at pure 1.000x natural pitch well before pre-ramp lead window")
+	}
+	if !sawMixing || !sawCompleted {
+		t.Fatalf("expected pre-ramped transition to trigger and complete (sawMixing=%v sawCompleted=%v)", sawMixing, sawCompleted)
+	}
+	// Because pre-ramp aligned 122 -> 128 BPM before TriggerTime, Deck B must enter right near 1.000x!
+	if math.Abs(inEntryRatio-1.0) > 0.015 {
+		t.Errorf("expected Deck B to enter near natural pitch (1.000 ±0.015) after pre-ramp, got %.4f", inEntryRatio)
+	}
+}
+
+func TestAudioMixerMashupBeatExactDropUnderRateLimit(t *testing.T) {
+	// Even with a +10% BPM gap (120 -> 132) triggered immediately (rate-limited tempo curve during mix),
+	// Mashup's sharp drop at BeatSwapProgress MUST hit incoming's BeatCueIn accurately because
+	// transition progress tracks exact musical outgoing beats!
+	bufA := makeSilentStereoBuf(50, DefaultSampleRate)
+	bufB := makeSilentStereoBuf(50, DefaultSampleRate)
+
+	// Incoming has 4 bars of vocals before BeatCueIn (at 132 BPM, 16 beats = 7.2727s).
+	inBeatSec := 60.0 / 132.0
+	inBeatCueIn := time.Duration(24.0 * inBeatSec * float64(time.Second)) // beat 24 = 10.909s
+	inMashStart := time.Duration(8.0 * inBeatSec * float64(time.Second))  // beat 8 = 3.636s (16 beats before BeatCueIn!)
+
+	metaA := dj.TrackMetadata{ID: "a-mash", BPM: 120.0, Duration: 50 * time.Second, HasBeat: true}
+	metaB := dj.TrackMetadata{
+		ID: "b-mash", BPM: 132.0, Duration: 50 * time.Second,
+		BeatCueIn: inBeatCueIn, MelodyCueIn: 0, HasBeat: true,
+	}
+
+	mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
+	mixer.LoadDeck(dj.DeckA, metaA, bufA, 4*time.Second, true) // exact beat 8 (phase 0) at 120 BPM
+	mixer.LoadDeck(dj.DeckB, metaB, bufB, inBeatCueIn, false)
+
+	plan := dj.MixPlan{
+		OutgoingTrackID:  metaA.ID,
+		IncomingTrackID:  metaB.ID,
+		OutgoingDeck:     dj.DeckA,
+		IncomingDeck:     dj.DeckB,
+		Strategy:         dj.StrategyMashup,
+		TriggerTime:      20 * time.Second,
+		IncomingStart:    inMashStart,
+		TargetBPM:        120.0,
+		TransitionBars:   4,
+		BeatSwapProgress: 0.889,
+	}
+	mixer.ArmMixPlan(&plan)
+	if !mixer.TriggerMixNow() {
+		t.Fatalf("TriggerMixNow failed")
+	}
+
+	var posAtSwap time.Duration
+	crossedSwap := false
+	maxBlocks := (15 * DefaultSampleRate) / mixerBlockFrames
+	for i := 0; i < maxBlocks; i++ {
+		mixer.RenderBlock(mixerBlockFrames)
+		tel := mixer.Telemetry()
+		if tel.State == dj.StateMixing && !crossedSwap && tel.MixProgress >= plan.BeatSwapProgress {
+			crossedSwap = true
+			posAtSwap = tel.DeckB.Position
+			break
+		}
+	}
+	if !crossedSwap {
+		t.Fatalf("expected Mashup transition to reach BeatSwapProgress=%.3f", plan.BeatSwapProgress)
+	}
+	diff := posAtSwap - inBeatCueIn
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 150*time.Millisecond {
+		t.Errorf("Mashup drop under rate limit missed BeatCueIn: posAtSwap=%v want=%v (diff=%v)",
+			posAtSwap, inBeatCueIn, diff)
+	}
+}

@@ -23,31 +23,102 @@ var version = "dev"
 
 func main() {
 	var (
-		showVersion   = flag.Bool("version", false, "Print version and exit")
-		addr          = flag.String("addr", envOrDefault("RAKDAN_ADDR", "AUTODJ_ADDR", ":8080"), "HTTP listen address (e.g. :8080)")
-		outputMode    = flag.String("output", envOrDefault("RAKDAN_OUTPUT", "AUTODJ_OUTPUT", "null"), "Audio output backend: 'alsa' (Raspberry Pi speakers) or 'null' (headless/browser monitor)")
-		alsaDevice    = flag.String("alsa-device", envOrDefault("RAKDAN_ALSA_DEVICE", "AUTODJ_ALSA_DEVICE", "default"), "ALSA output device when -output=alsa")
-		alsaCard      = flag.String("alsa-card", envOrDefault("RAKDAN_ALSA_CARD", "AUTODJ_ALSA_CARD", ""), "Optional ALSA card index/name for Raspberry Pi system volume (empty auto-detects)")
-		alsaControl   = flag.String("alsa-control", envOrDefault("RAKDAN_ALSA_CONTROL", "AUTODJ_ALSA_CONTROL", ""), "Optional ALSA mixer control name for system volume (e.g. Headphone, PCM, Master)")
-		librespotPipe = flag.String("librespot-pipe", envOrDefault("RAKDAN_LIBRESPOT_PIPE", "AUTODJ_LIBRESPOT_PIPE", ""), "Path to librespot raw PCM FIFO pipe (librespot --backend pipe)")
-		alsaLoopback  = flag.String("alsa-loopback", envOrDefault("RAKDAN_ALSA_LOOPBACK", "AUTODJ_ALSA_LOOPBACK", ""), "ALSA loopback capture device (e.g. hw:Loopback,1,0)")
-		localAudioDir = flag.String("local-dir", envOrDefault("RAKDAN_LOCAL_DIR", "AUTODJ_LOCAL_DIR", ""), "Optional local folder containing .wav/.mp3/.flac tracks")
-		tokenFile     = flag.String("token-file", envOrDefault("RAKDAN_TOKEN_FILE", "AUTODJ_TOKEN_FILE", ".spotify_token.json"), "Optional JSON path for persisting runtime Spotify tokens (empty disables disk write)")
-		recordWAV     = flag.String("record-wav", envOrDefault("RAKDAN_RECORD_WAV", "AUTODJ_RECORD_WAV", ""), "Optional path to record live master DJ mix as a .wav file")
-		synthFallback = flag.Bool("synth-fallback", envBoolOrDefault("RAKDAN_SYNTH_FALLBACK", "AUTODJ_SYNTH_FALLBACK", true), "Fallback to procedural electronic synth PCM when librespot/local files are unavailable")
-		autoDemo      = flag.Bool("demo", envBoolOrDefault("RAKDAN_DEMO", "AUTODJ_DEMO", false), "Automatically load and play the built-in Demo Electronic Party Set on startup")
-		enableTLS     = flag.Bool("tls", envBoolOrDefault("RAKDAN_TLS", "AUTODJ_TLS", false), "Enable HTTPS with auto-generated self-signed TLS cert (allows https://<pi-ip>/callback in Spotify)")
-		tlsCert       = flag.String("tls-cert", envOrDefault("RAKDAN_TLS_CERT", "AUTODJ_TLS_CERT", "tls.crt"), "TLS certificate path when -tls is enabled")
-		tlsKey        = flag.String("tls-key", envOrDefault("RAKDAN_TLS_KEY", "AUTODJ_TLS_KEY", "tls.key"), "TLS private key path when -tls is enabled")
-		authUser      = flag.String("auth-user", envOrDefault("RAKDAN_AUTH_USER", "AUTODJ_AUTH_USER", ""), "Optional HTTP Basic Auth username to protect the Web Remote UI")
-		authPass      = flag.String("auth-pass", envOrDefault("RAKDAN_AUTH_PASS", "AUTODJ_AUTH_PASS", ""), "Optional HTTP Basic Auth password to protect the Web Remote UI")
-		cueStrategy   = flag.String("strategy", envOrDefault("RAKDAN_STRATEGY", "AUTODJ_STRATEGY", "conservative"), "Auto cue-in/out & mix strategy: 'conservative', 'keep_the_beat', or 'mashup'")
+		showVersion         = flag.Bool("version", false, "Print version and exit")
+		addr                = flag.String("addr", envOrDefault("RAKDAN_ADDR", "AUTODJ_ADDR", ":8080"), "HTTP listen address (e.g. :8080)")
+		outputMode          = flag.String("output", envOrDefault("RAKDAN_OUTPUT", "AUTODJ_OUTPUT", "null"), "Audio output backend: 'alsa' (Raspberry Pi speakers) or 'null' (headless/browser monitor)")
+		alsaDevice          = flag.String("alsa-device", envOrDefault("RAKDAN_ALSA_DEVICE", "AUTODJ_ALSA_DEVICE", "default"), "ALSA output device when -output=alsa")
+		alsaCard            = flag.String("alsa-card", envOrDefault("RAKDAN_ALSA_CARD", "AUTODJ_ALSA_CARD", ""), "Optional ALSA card index/name for Raspberry Pi system volume (empty auto-detects)")
+		alsaControl         = flag.String("alsa-control", envOrDefault("RAKDAN_ALSA_CONTROL", "AUTODJ_ALSA_CONTROL", ""), "Optional ALSA mixer control name for system volume (e.g. Headphone, PCM, Master)")
+		librespotPipe       = flag.String("librespot-pipe", envOrDefault("RAKDAN_LIBRESPOT_PIPE", "AUTODJ_LIBRESPOT_PIPE", ""), "Path to librespot raw PCM FIFO pipe (librespot --backend pipe)")
+		alsaLoopback        = flag.String("alsa-loopback", envOrDefault("RAKDAN_ALSA_LOOPBACK", "AUTODJ_ALSA_LOOPBACK", ""), "ALSA loopback capture device (e.g. hw:Loopback,1,0)")
+		localAudioDir       = flag.String("local-dir", envOrDefault("RAKDAN_LOCAL_DIR", "AUTODJ_LOCAL_DIR", ""), "Optional local folder containing .wav/.mp3/.flac tracks")
+		tokenFile           = flag.String("token-file", envOrDefault("RAKDAN_TOKEN_FILE", "AUTODJ_TOKEN_FILE", ".spotify_token.json"), "Optional JSON path for persisting runtime Spotify tokens (empty disables disk write)")
+		recordWAV           = flag.String("record-wav", envOrDefault("RAKDAN_RECORD_WAV", "AUTODJ_RECORD_WAV", ""), "Optional path to record live master DJ mix as a .wav file")
+		synthFallback       = flag.Bool("synth-fallback", envBoolOrDefault("RAKDAN_SYNTH_FALLBACK", "AUTODJ_SYNTH_FALLBACK", true), "Fallback to procedural electronic synth PCM when librespot/local files are unavailable")
+		autoDemo            = flag.Bool("demo", envBoolOrDefault("RAKDAN_DEMO", "AUTODJ_DEMO", false), "Automatically load and play the built-in Demo Electronic Party Set on startup")
+		enableTLS           = flag.Bool("tls", envBoolOrDefault("RAKDAN_TLS", "AUTODJ_TLS", false), "Enable HTTPS with auto-generated self-signed TLS cert (allows https://<pi-ip>/callback in Spotify)")
+		tlsCert             = flag.String("tls-cert", envOrDefault("RAKDAN_TLS_CERT", "AUTODJ_TLS_CERT", "tls.crt"), "TLS certificate path when -tls is enabled")
+		tlsKey              = flag.String("tls-key", envOrDefault("RAKDAN_TLS_KEY", "AUTODJ_TLS_KEY", "tls.key"), "TLS private key path when -tls is enabled")
+		authUser            = flag.String("auth-user", envOrDefault("RAKDAN_AUTH_USER", "AUTODJ_AUTH_USER", ""), "Optional HTTP Basic Auth username to protect the Web Remote UI")
+		authPass            = flag.String("auth-pass", envOrDefault("RAKDAN_AUTH_PASS", "AUTODJ_AUTH_PASS", ""), "Optional HTTP Basic Auth password to protect the Web Remote UI")
+		cueStrategy         = flag.String("strategy", envOrDefault("RAKDAN_STRATEGY", "AUTODJ_STRATEGY", "conservative"), "Auto cue-in/out & mix strategy: 'conservative', 'keep_the_beat', or 'mashup'")
+		swiishEnabled       = flag.Bool("swiish", envBoolOrDefault("RAKDAN_SWIISH", "AUTODJ_SWIISH", false), "Expose the Web Remote publicly over HTTPS via swii.sh alongside the LAN server")
+		swiishGateway       = flag.String("swiish-gateway", "", "swii.sh gateway QUIC address (env: SWIISH_GATEWAY, default: swii.sh:5858)")
+		swiishNetwork       = flag.String("swiish-network", "", "swii.sh overlay network / realm ID (env: SWIISH_NETWORK_ID)")
+		swiishToken         = flag.String("swiish-token", "", "swii.sh shared or swt1. capability token (env: SWIISH_AUTH_TOKEN)")
+		swiishCert          = flag.String("swiish-cert", "", "swii.sh client mTLS certificate path (env: SWIISH_AUTH_CERT)")
+		swiishKey           = flag.String("swiish-key", "", "swii.sh client mTLS private key path (env: SWIISH_AUTH_KEY)")
+		swiishCA            = flag.String("swiish-ca", "", "swii.sh CA certificate bundle path (env: SWIISH_AUTH_CA)")
+		swiishScheme        = flag.String("swiish-scheme", "", "swii.sh portal scheme (default: http, env: SWIISH_SCHEME)")
+		swiishName          = flag.String("swiish-name", "", "swii.sh public portal name (env: SWIISH_PORTAL_NAME)")
+		swiishTLS           = flag.Bool("swiish-tls", false, "Request an automatic ACME certificate on swii.sh (env: SWIISH_PORTAL_TLS_ENABLED)")
+		swiishSNI           = flag.String("swiish-sni", "", "Custom public hostname / SNI for swii.sh (env: SWIISH_PORTAL_SNI)")
+		swiishInsecure      = flag.Bool("swiish-insecure", false, "Skip swii.sh gateway TLS verification (env: SWIISH_INSECURE_SKIP_VERIFY)")
+		swiishOIDCIssuer    = flag.String("swiish-oidc-issuer", "", "OIDC issuer URL to require login on the public swii.sh portal (env: SWIISH_OIDC_ISSUER)")
+		swiishOIDCClientID  = flag.String("swiish-oidc-client-id", "", "OIDC client ID for swii.sh (env: SWIISH_OIDC_CLIENT_ID)")
+		swiishOIDCSecret    = flag.String("swiish-oidc-client-secret", "", "OIDC client secret for swii.sh (env: SWIISH_OIDC_CLIENT_SECRET)")
+		swiishOIDCScopes    = flag.String("swiish-oidc-scopes", "", "Comma-separated OIDC scopes for swii.sh (env: SWIISH_OIDC_SCOPES)")
+		swiishOIDCRedirect  = flag.String("swiish-oidc-redirect-url", "", "OIDC redirect URL override for swii.sh (env: SWIISH_OIDC_REDIRECT_URL)")
+		swiishOIDCIDP       = flag.String("swiish-oidc-idp", "", "Optional upstream IDP hint for swii.sh OIDC (env: SWIISH_OIDC_IDP)")
+		swiishAPURL         = flag.String("swiish-authpole-url", "", "Auth Pole base URL for swii.sh OIDC provisioning (env: SWIISH_AUTHPOLE_URL)")
+		swiishAPOrg         = flag.String("swiish-authpole-org", "", "Auth Pole organization ID (env: SWIISH_AUTHPOLE_ORG)")
+		swiishAPAdminToken  = flag.String("swiish-authpole-admin-token", "", "Auth Pole admin token (env: SWIISH_AUTHPOLE_ADMIN_TOKEN)")
+		swiishAPAccessToken = flag.String("swiish-authpole-access-token", "", "Auth Pole access token (env: SWIISH_AUTHPOLE_ACCESS_TOKEN)")
+		swiishAPClientID    = flag.String("swiish-authpole-client-id", "", "Pre-provisioned Auth Pole client ID (env: SWIISH_AUTHPOLE_CLIENT_ID)")
+		swiishAPClientSec   = flag.String("swiish-authpole-client-secret", "", "Pre-provisioned Auth Pole client secret (env: SWIISH_AUTHPOLE_CLIENT_SECRET)")
+		swiishAPIDP         = flag.String("swiish-authpole-idp", "", "Auth Pole IDP hint (env: SWIISH_AUTHPOLE_IDP)")
+		swiishAPAllowedIDPs = flag.String("swiish-authpole-allowed-idps", "", "Comma-separated allowed IDPs for Auth Pole (env: SWIISH_AUTHPOLE_ALLOWED_IDPS)")
 	)
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Printf("rakdan-automati %s\n", version)
 		return
+	}
+
+	explicitFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
+	_, hasEnvSwiish := os.LookupEnv("RAKDAN_SWIISH")
+	_, hasEnvLegacySwiish := os.LookupEnv("AUTODJ_SWIISH")
+	_, hasEnvSwiishTLS := os.LookupEnv("SWIISH_PORTAL_TLS_ENABLED")
+	_, hasEnvSwiishInsecure := os.LookupEnv("SWIISH_INSECURE_SKIP_VERIFY")
+
+	swiishCfg, useSwiish, err := server.BuildSwiishClientConfig(server.SwiishOptions{
+		Enabled:              *swiishEnabled,
+		EnabledExplicit:      explicitFlags["swiish"] || hasEnvSwiish || hasEnvLegacySwiish,
+		GatewayAddr:          *swiishGateway,
+		NetworkID:            *swiishNetwork,
+		AuthToken:            *swiishToken,
+		AuthCert:             *swiishCert,
+		AuthKey:              *swiishKey,
+		AuthCA:               *swiishCA,
+		Scheme:               *swiishScheme,
+		Name:                 *swiishName,
+		TLSEnabled:           *swiishTLS,
+		TLSEnabledExplicit:   explicitFlags["swiish-tls"] || hasEnvSwiishTLS,
+		SNI:                  *swiishSNI,
+		InsecureSkipVerify:   *swiishInsecure,
+		InsecureExplicit:     explicitFlags["swiish-insecure"] || hasEnvSwiishInsecure,
+		OIDCIssuer:           *swiishOIDCIssuer,
+		OIDCClientID:         *swiishOIDCClientID,
+		OIDCClientSecret:     *swiishOIDCSecret,
+		OIDCScopes:           *swiishOIDCScopes,
+		OIDCRedirectURL:      *swiishOIDCRedirect,
+		OIDCIDP:              *swiishOIDCIDP,
+		AuthPoleURL:          *swiishAPURL,
+		AuthPoleOrg:          *swiishAPOrg,
+		AuthPoleAdminToken:   *swiishAPAdminToken,
+		AuthPoleAccessToken:  *swiishAPAccessToken,
+		AuthPoleClientID:     *swiishAPClientID,
+		AuthPoleClientSecret: *swiishAPClientSec,
+		AuthPoleIDP:          *swiishAPIDP,
+		AuthPoleAllowedIDPs:  *swiishAPAllowedIDPs,
+	})
+	if err != nil {
+		log.Fatalf("swiish configuration error: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -137,9 +208,13 @@ func main() {
 		}()
 	}
 
-	// 4. Start embedded HTTP/HTTPS + WebSocket Remote Server.
+	// 4. Start embedded HTTP/HTTPS + WebSocket Remote Server (LAN + optional swii.sh public ingress).
 	srv := server.New(controller, spotifyMgr, monitorHub)
 	srv.SetSystemVolume(sysVol)
+	if useSwiish {
+		srv.SetPublicURL(server.FormatSwiishPublicURL(swiishCfg))
+	}
+
 	handler := server.WrapBasicAuth(srv.Handler(), *authUser, *authPass)
 	if *authUser != "" && *authPass != "" {
 		log.Printf("[server] Web Remote Basic Auth enabled for user %q", *authUser)
@@ -168,11 +243,34 @@ func main() {
 		}
 	}()
 
+	var swiishDone chan struct{}
+	if useSwiish {
+		swiishDone = make(chan struct{})
+		publicURL := server.FormatSwiishPublicURL(swiishCfg)
+		authMode := server.SwiishAuthMode(swiishCfg, *authUser, *authPass)
+		log.Printf("[swiish] exposing Web Remote publicly at %s (gateway=%s, network=%s, auth=%s)",
+			publicURL, swiishCfg.GatewayAddr, swiishCfg.NetworkID, authMode)
+		if authMode == "open" {
+			log.Printf("[swiish] WARNING: public portal has no OIDC or Basic Auth configured; consider setting SWIISH_OIDC_ISSUER / SWIISH_AUTHPOLE_* or RAKDAN_AUTH_USER/PASS")
+		}
+		swiishHandler := server.WrapSwiishHandler(srv.Handler(), swiishCfg, *authUser, *authPass)
+		go func() {
+			defer close(swiishDone)
+			_ = server.RunSwiishWithRetry(ctx, swiishCfg, swiishHandler, nil)
+		}()
+	}
+
 	<-ctx.Done()
 	log.Printf("[server] shutting down gracefully...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+	if swiishDone != nil {
+		select {
+		case <-swiishDone:
+		case <-shutdownCtx.Done():
+		}
+	}
 }
 
 func envOrDefault(key, legacyKey, fallback string) string {

@@ -66,16 +66,50 @@ Once installed, open `http://<raspberry-pi-ip>:8080` from any phone or laptop on
   - `source.go`: `LibrespotCaptureSource` (named pipe or ALSA loopback), `LocalFileSource` (WAV + ffmpeg), and `SynthDemoSource` (built-in 6-track electronic party set for immediate zero-hardware demo & testing).
   - `output.go`: Zero-CGo `ALSAOutput` (`aplay`), `WAVFileOutput` recorder, `ClockedNullSink`, and non-blocking `MonitorHub` for live browser audio monitoring (`/api/audio/monitor`).
 - `internal/spotify/` — Runtime Spotify OAuth2 flow + direct Access/Refresh Token injection + optional JSON persistence + playlist fetching via `github.com/zmb3/spotify/v2`.
-- `internal/server/` — REST & WebSocket server (`/`, `/callback`, `/api/auth/spotify`, `/api/playlist/load`, `/api/mode`, `/api/strategy`, `/api/control/*`, `/ws/telemetry`, `/api/audio/monitor`).
+- `internal/server/` — REST & WebSocket server (`/`, `/callback`, `/api/auth/spotify`, `/api/ingress`, `/api/playlist/load`, `/api/mode`, `/api/strategy`, `/api/control/*`, `/ws/telemetry`, `/api/audio/monitor`) plus optional `swii.sh` public HTTPS SDK ingress.
 - `web/` — Vanilla HTML5/CSS/JS tactile DJ remote embedded via `//go:embed`.
 - `install.sh` & `deploy/` — 1-click Raspberry Pi installer, `systemd` unit, and `asound.conf` ALSA loopback guide.
+
+## Public HTTPS Access via swii.sh (Zero Open Ports)
+
+Rakdan Automati integrates directly with the [swii.sh](https://swii-sh.netlify.app/) Go SDK ([`github.com/swii-sh/swii.sh-sdk-go`](https://github.com/swii-sh/swii.sh-sdk-go)) so your Raspberry Pi dials out over QUIC and exposes the Web Remote publicly at `https://<portal>.swii.sh` (or a custom domain with automatic ACME TLS) alongside your local LAN server (`:8080`).
+
+### Quick Start (CLI / Environment Variables)
+
+```bash
+export RAKDAN_SWIISH=true
+export SWIISH_GATEWAY=swii.sh:5858          # default when RAKDAN_SWIISH=true
+export SWIISH_NETWORK_ID=my-network
+export SWIISH_AUTH_TOKEN=swt1....
+export SWIISH_PORTAL_NAME=rakdan            # serves https://rakdan.swii.sh
+
+# Optional: protect the public portal with OIDC (or Auth Pole) at the swii.sh gateway
+export SWIISH_OIDC_ISSUER=https://authpole.swii.sh/organizations/my-org
+export SWIISH_OIDC_CLIENT_ID=rakdan
+
+./bin/rakdan-automati -demo
+```
+
+Or pass flags to the 1-click Raspberry Pi installer (or edit `/etc/rakdan-automati/rakdan-automati.env` and restart `rakdan-automati`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/avivklas/rakdan-automati/main/install.sh | sudo bash -s -- \
+  --swiish \
+  --swiish-name rakdan \
+  --swiish-network my-network \
+  --swiish-token swt1....
+```
+
+- **Authentication**: When `SWIISH_OIDC_ISSUER` (or `SWIISH_AUTHPOLE_*`) is configured, the `swii.sh` gateway enforces OIDC login and Rakdan Automati verifies the signed `swiish.RequestIdentity(r)` proof on every request without double-prompting for HTTP Basic Auth. When OIDC is not configured, the public listener falls back to `RAKDAN_AUTH_USER` / `RAKDAN_AUTH_PASS` Basic Auth if set.
+- **Custom Domains (Automatic ACME)**: Set `SWIISH_PORTAL_TLS_ENABLED=true` and `SWIISH_PORTAL_SNI=dj.example.com` (or pass `--swiish-sni dj.example.com` / `-swiish-tls -swiish-sni dj.example.com`) with a DNS `CNAME` pointing to `swii.sh`.
+- **Direct Spotify OAuth Callback**: When opened over `https://<portal>.swii.sh` (or your custom domain), Spotify Setup automatically uses `https://<your-public-host>/callback` directly.
 
 ## Connect Spotify at Runtime (Trusted HTTPS Callback, Zero Pi TLS Needed)
 
 Spotify requires `https://` redirect URIs and does not support direct username/password login against the Spotify Web API. Rakdan Automati supports **4 working methods** out of the box—open **Spotify Setup** in the Web Remote:
 
 1. **Full Account — OAuth2 PKCE via Trusted GitHub Pages HTTPS Relay (Recommended)**:
-   - Add `https://avivklas.github.io/rakdan-automati/callback.html` in your Spotify Developer Dashboard → **Redirect URIs**.
+   - Add `https://avivklas.github.io/rakdan-automati/callback.html` (or `https://<your-swiish-host>/callback` when using `swii.sh`) in your Spotify Developer Dashboard → **Redirect URIs**.
    - Paste your Spotify **Client ID** (Client Secret is optional with PKCE `S256`) and click **Authorize with Spotify**.
    - After you approve, the static GitHub Pages callback runs 100% locally in your browser and automatically redirects straight back to your Raspberry Pi `/callback`—giving you full access to browse and select all your **private**, collaborative, and public playlists!
 2. **Quick Connect — Public Playlists (App Key Only)**:

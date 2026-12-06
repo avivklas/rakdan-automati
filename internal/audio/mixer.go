@@ -110,8 +110,9 @@ type activeTransition struct {
 	outNaturalBPM float64
 	inNaturalBPM  float64
 	beatRatio     float64 // Harmonic ratio inBeats/outBeats (e.g., 1.0, 0.75 for 3:4, 0.5 for 1:2)
-	totalFrames   float64
-	elapsedFrames float64
+	curOutBPM     float64 // Live rate-limited outgoing effective BPM during transition
+	totalBeats    float64 // Total musical outgoing beats spanning the transition
+	elapsedBeats  float64 // Elapsed musical outgoing beats so far
 }
 
 // MixerTelemetry holds a point-in-time snapshot of the real-time audio engine.
@@ -170,6 +171,69 @@ func clampTempoRatio(r float64) float64 {
 		return 1.18
 	}
 	return r
+}
+
+// melodyLevelAt samples the track's normalized vocal/melody curve at posSec in [0, 1].
+// When a track has no analyzed MelodyCurve, it returns a conservative 0.5 default.
+func melodyLevelAt(meta *dj.TrackMetadata, posSec float64) float64 {
+	if meta == nil || len(meta.MelodyCurve) == 0 || meta.Duration <= 0 {
+		return 0.5
+	}
+	durSec := meta.Duration.Seconds()
+	if durSec <= 0 {
+		return 0.5
+	}
+	frac := posSec / durSec
+	if frac <= 0 {
+		return clamp01(meta.MelodyCurve[0])
+	}
+	if frac >= 1 {
+		return clamp01(meta.MelodyCurve[len(meta.MelodyCurve)-1])
+	}
+	fIdx := frac * float64(len(meta.MelodyCurve)-1)
+	i0 := int(math.Floor(fIdx))
+	i1 := i0 + 1
+	if i1 >= len(meta.MelodyCurve) {
+		return clamp01(meta.MelodyCurve[len(meta.MelodyCurve)-1])
+	}
+	t := fIdx - float64(i0)
+	return clamp01(meta.MelodyCurve[i0]*(1.0-t) + meta.MelodyCurve[i1]*t)
+}
+
+// tempoSlewRatePerSec returns the maximum fractional tempo/pitch change rate (|d(ln(ratio))/dt|)
+// allowed for the current audible melody/vocal presence so pitch drift never distracts listeners.
+func tempoSlewRatePerSec(melodyPresence float64) float64 {
+	if melodyPresence <= 0.15 {
+		return dj.MaxTempoSlewPerSec
+	}
+	if melodyPresence >= 0.70 {
+		return dj.MelodyTempoSlewPerSec
+	}
+	t := (melodyPresence - 0.15) / (0.70 - 0.15)
+	return dj.MaxTempoSlewPerSec + (dj.MelodyTempoSlewPerSec-dj.MaxTempoSlewPerSec)*t
+}
+
+// slewByFactor advances current multiplicatively toward target by at most maxFactor (> 1),
+// guaranteeing a strict constant-cents-per-second pitch/tempo rate limit.
+func slewByFactor(current, target, maxFactor float64) float64 {
+	if current <= 0 || target <= 0 || maxFactor <= 1.0 {
+		return target
+	}
+	if target > current {
+		next := current * maxFactor
+		if next > target {
+			return target
+		}
+		return next
+	}
+	if target < current {
+		next := current / maxFactor
+		if next < target {
+			return target
+		}
+		return next
+	}
+	return target
 }
 
 // NewAudioMixer constructs a dual-deck AudioMixer targeting the provided OutputSink.
@@ -441,15 +505,13 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		alignedStartSec = 0
 	}
 
-	// Compute transition duration in output frames from TransitionBars (4 outgoing beats per bar)
-	// using the harmonic outgoing tempo ramp: outBPM -> inBPM / beatRatio.
+	// Compute transition length in exact musical outgoing beats (4 outgoing beats per bar) so
+	// beat-swap and mashup drops land on exact downbeats regardless of rate-limited tempo glides.
 	bars := plan.TransitionBars
 	if bars <= 0 {
 		bars = 4
 	}
-	outEndBPM := inBPM / beatRatio
-	avgOutBPM := 0.5 * (outBPM + outEndBPM)
-	plannedTransSec := float64(bars*4) * (60.0 / avgOutBPM)
+	plannedOutBeats := float64(bars * 4)
 	if plan.Strategy == dj.StrategyMashup {
 		swap := plan.BeatSwapProgress
 		if swap <= 0 {
@@ -458,32 +520,41 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		}
 		if swap >= 0.40 && swap <= 0.96 {
 			// [0 .. swap] spans the exact mashup phrase (bars*4 outgoing beats), followed by the brief post-drop lock.
-			plannedTransSec = plannedTransSec / swap
+			plannedOutBeats = plannedOutBeats / swap
 		}
 	}
-	transSec := plannedTransSec
+	totalOutBeats := plannedOutBeats
 
-	// Clamp transition duration to remaining audio on outgoing deck so we never run dry mid-fade.
+	// Clamp transition beats to remaining track-native audio on both decks so we never run dry mid-fade.
 	outRemainSec := float64(outDeck.buffer.NumFrames()-int(outDeck.pos)) / float64(outDeck.buffer.SampleRate)
-	if outRemainSec > 1.5 && transSec > outRemainSec-0.5 {
-		transSec = math.Max(2.0, outRemainSec-0.5)
+	outRemainBeats := (outRemainSec - 0.5) * (outBPM / 60.0)
+	if outRemainSec > 1.5 && totalOutBeats > outRemainBeats {
+		totalOutBeats = math.Max(4.0, outRemainBeats)
 	}
 	inRemainSec := float64(inDeck.buffer.NumFrames())/float64(inDeck.buffer.SampleRate) - alignedStartSec
-	if inRemainSec > 1.5 && transSec > inRemainSec-1.0 {
-		transSec = math.Max(2.0, inRemainSec-1.0)
+	inRemainOutBeats := (inRemainSec - 1.0) * (inBPM / 60.0) / beatRatio
+	if inRemainSec > 1.5 && totalOutBeats > inRemainOutBeats {
+		totalOutBeats = math.Max(4.0, inRemainOutBeats)
 	}
 
 	// If transition was shortened (e.g. late Mix Now), keep mashup sharp drop inside safe bounds.
-	if plan.Strategy == dj.StrategyMashup && transSec < plannedTransSec*0.85 {
+	if plan.Strategy == dj.StrategyMashup && totalOutBeats < plannedOutBeats*0.85 {
 		if plan.BeatSwapProgress > 0.88 || plan.BeatSwapProgress <= 0 {
 			plan.BeatSwapProgress = 0.84
 		}
 	}
 
+	// Preserve outgoing deck's live (possibly pre-ramped) tempo seamlessly with zero pitch jump,
+	// and lock incoming deck immediately to the exact harmonic beat ratio.
+	startOutBPM := outBPM * clampTempoRatio(outDeck.tempoRatio)
+	if startOutBPM <= 0 {
+		startOutBPM = outBPM
+	}
+
 	inDeck.eqFilter.Reset()
 	inDeck.pos = inDeck.buffer.FrameForDuration(time.Duration(alignedStartSec * float64(time.Second)))
 	inDeck.playing = true
-	inDeck.tempoRatio = clampTempoRatio((outBPM * beatRatio) / inBPM)
+	inDeck.tempoRatio = clampTempoRatio((startOutBPM * beatRatio) / inBPM)
 	inDeck.volume = 1.0
 	outEQ, inEQ := ComputeTransitionEQ(plan.Strategy, 0, plan.BeatSwapProgress)
 	outDeck.eq = outEQ
@@ -496,8 +567,9 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		outNaturalBPM: outBPM,
 		inNaturalBPM:  inBPM,
 		beatRatio:     beatRatio,
-		totalFrames:   math.Max(1, transSec*float64(m.sampleRate)),
-		elapsedFrames: 0,
+		curOutBPM:     startOutBPM,
+		totalBeats:    math.Max(1.0, totalOutBeats),
+		elapsedBeats:  0,
 	}
 	m.armedPlan = nil
 	m.paused = false
@@ -534,8 +606,8 @@ func (m *AudioMixer) Telemetry() MixerTelemetry {
 	}
 
 	var mixProg float64
-	if m.transition != nil && m.transition.totalFrames > 0 {
-		mixProg = math.Min(1.0, m.transition.elapsedFrames/m.transition.totalFrames)
+	if m.transition != nil && m.transition.totalBeats > 0 {
+		mixProg = math.Min(1.0, m.transition.elapsedBeats/m.transition.totalBeats)
 	}
 
 	var planCopy *dj.MixPlan
@@ -559,6 +631,33 @@ func (m *AudioMixer) Telemetry() MixerTelemetry {
 		MasterVolume: m.masterVolume,
 		Muted:        m.muted,
 	}
+}
+
+// soloTempoTargetLocked determines the active deck's target tempo ratio and melody-aware slew rate
+// outside of an active transition:
+//   - Ahead of an armed MixPlan (within PreRampLeadDuration of TriggerTime): smoothly pre-ramps
+//     toward PreRampTargetRatio so tempos arrive aligned before the snappy transition begins.
+//   - Otherwise: smoothly settles any residual tempo offset back toward unity (1.0) without snapping.
+func (m *AudioMixer) soloTempoTargetLocked(active *deckRuntime) (targetRatio float64, slewRate float64) {
+	curPosSec := active.pos / float64(active.buffer.SampleRate)
+	mel := melodyLevelAt(active.meta, curPosSec)
+	slewRate = tempoSlewRatePerSec(mel)
+	targetRatio = 1.0
+
+	if m.armedPlan != nil && active.meta != nil && active.meta.ID == m.armedPlan.OutgoingTrackID {
+		inDeck := m.deckLocked(m.activeDeck.Other())
+		if inDeck.meta != nil && inDeck.meta.ID == m.armedPlan.IncomingTrackID &&
+			active.meta.BPM > 0 && inDeck.meta.BPM > 0 {
+			rIn, rOut := m.armedPlan.EffectiveBeatRatio()
+			preTarget := clampTempoRatio(dj.PreRampTargetRatio(active.meta.BPM, inDeck.meta.BPM, rIn, rOut))
+			leadDur := dj.PreRampLeadDuration(active.meta.BPM, inDeck.meta.BPM, rIn, rOut)
+			curPos := active.buffer.DurationForFrame(active.pos)
+			if leadDur > 0 && curPos >= m.armedPlan.TriggerTime-leadDur {
+				targetRatio = preTarget
+			}
+		}
+	}
+	return targetRatio, slewRate
 }
 
 // RenderBlock synthesizes a single interleaved stereo block (frames * 2 samples)
@@ -588,6 +687,48 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 		}
 	}
 
+	dt := 1.0 / float64(m.sampleRate)
+
+	// Precompute block-level rate-limit factors (~11.6 ms cadence matches MelodyCurve & avoids per-sample exp()).
+	var (
+		trMaxFactor   float64
+		soloTarget    float64
+		soloMaxFactor float64
+		soloReady     bool
+	)
+	updateSoloTempo := func() {
+		active := m.deckLocked(m.activeDeck)
+		if active.playing && active.buffer != nil && active.meta != nil {
+			var rate float64
+			soloTarget, rate = m.soloTempoTargetLocked(active)
+			soloMaxFactor = math.Exp(rate * dt)
+			soloReady = true
+		} else {
+			soloReady = false
+		}
+	}
+	if tr := m.transition; tr != nil {
+		outDeck := m.deckLocked(tr.outDeck)
+		inDeck := m.deckLocked(tr.inDeck)
+		var outMel, inMel float64
+		if outDeck.buffer != nil {
+			outMel = melodyLevelAt(outDeck.meta, outDeck.pos/float64(outDeck.buffer.SampleRate))
+		}
+		if inDeck.buffer != nil {
+			inMel = melodyLevelAt(inDeck.meta, inDeck.pos/float64(inDeck.buffer.SampleRate))
+		}
+		outMidW := math.Min(1.0, outDeck.eq.Mid)
+		inMidW := math.Min(1.0, inDeck.eq.Mid)
+		if tr.plan.Strategy == dj.StrategyMashup {
+			// Mashup puts incoming vocals/melody front-and-center immediately on entry.
+			inMidW = math.Max(inMidW, 0.85)
+		}
+		activeMel := clamp01(math.Hypot(outMel*outMidW, inMel*inMidW))
+		trMaxFactor = math.Exp(tempoSlewRatePerSec(activeMel) * dt)
+	} else {
+		updateSoloTempo()
+	}
+
 	targetGain := volumeToGain(m.masterVolume, m.muted)
 	var sumSqA, sumSqB, sumSqM float64
 
@@ -598,28 +739,26 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 			m.currentMasterGain = targetGain
 		}
 
-		// Update dynamic tempo-matching and EQ bass-swap gains during active transition.
+		// Update rate-limited tempo-matching and EQ bass-swap gains during active transition,
+		// or gentle pre-ramp / post-mix tempo settling during solo playback.
 		if tr := m.transition; tr != nil {
-			prog := tr.elapsedFrames / tr.totalFrames
+			prog := tr.elapsedBeats / tr.totalBeats
 			if prog >= 1.0 {
 				m.finishTransitionLocked()
+				updateSoloTempo()
 			} else {
-				// Smoothly ramp outgoing tempo from outNaturalBPM -> inNaturalBPM/beatRatio while
-				// keeping incoming tempo locked at exact harmonic ratio (inEffectiveBPM / outEffectiveBPM == beatRatio).
+				// Rate-limit outgoing tempo toward inNaturalBPM/beatRatio while keeping incoming
+				// tempo locked at the exact harmonic ratio (inEffectiveBPM / outEffectiveBPM == beatRatio).
 				r := tr.beatRatio
 				if r <= 0 {
 					r = 1.0
 				}
 				outEndBPM := tr.inNaturalBPM / r
-				tempoProg := prog
 				xfadePos := prog
 				if tr.plan.Strategy == dj.StrategyMashup {
 					swap := tr.plan.BeatSwapProgress
 					if swap <= 0 {
 						swap = 0.88
-					}
-					if swap > 0.15 {
-						tempoProg = math.Min(1.0, prog/swap)
 					}
 					// Mirror the snappy DJ switch visually on the crossfader.
 					const hw = 0.015
@@ -633,11 +772,11 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 						xfadePos = 1.0
 					}
 				}
-				curOutBPM := tr.outNaturalBPM + (outEndBPM-tr.outNaturalBPM)*tempoProg
+				tr.curOutBPM = slewByFactor(tr.curOutBPM, outEndBPM, trMaxFactor)
 				outDeck := m.deckLocked(tr.outDeck)
 				inDeck := m.deckLocked(tr.inDeck)
-				outDeck.tempoRatio = clampTempoRatio(curOutBPM / tr.outNaturalBPM)
-				inDeck.tempoRatio = clampTempoRatio((curOutBPM * r) / tr.inNaturalBPM)
+				outDeck.tempoRatio = clampTempoRatio(tr.curOutBPM / tr.outNaturalBPM)
+				inDeck.tempoRatio = clampTempoRatio((tr.curOutBPM * r) / tr.inNaturalBPM)
 
 				outEQ, inEQ := ComputeTransitionEQ(tr.plan.Strategy, prog, tr.plan.BeatSwapProgress)
 				outDeck.eq = outEQ
@@ -648,7 +787,15 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 				} else {
 					m.crossfader = 1.0 - xfadePos
 				}
-				tr.elapsedFrames++
+				tr.elapsedBeats += (outDeck.tempoRatio * tr.outNaturalBPM / 60.0) * dt
+			}
+		} else if soloReady {
+			active := m.deckLocked(m.activeDeck)
+			if active.tempoRatio != soloTarget {
+				active.tempoRatio = clampTempoRatio(slewByFactor(active.tempoRatio, soloTarget, soloMaxFactor))
+				if math.Abs(active.tempoRatio-soloTarget) < 1e-6 {
+					active.tempoRatio = soloTarget
+				}
 			}
 		}
 
@@ -707,7 +854,10 @@ func (m *AudioMixer) finishTransitionLocked() {
 	outDeck.liveRMS = 0
 	outDeck.resetUnity()
 
-	inDeck.resetUnity()
+	// Reset incoming deck volume and EQ to unity, but preserve its live tempoRatio so any
+	// remaining pitch/tempo difference settles imperceptibly via the rate limiter (never snaps).
+	inDeck.volume = 1.0
+	inDeck.eq = dj.EQBandLevels{Low: 1, Mid: 1, High: 1}
 	m.activeDeck = tr.inDeck
 	if tr.inDeck == dj.DeckA {
 		m.crossfader = 0.0
