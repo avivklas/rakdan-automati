@@ -370,6 +370,11 @@ body {
   border-color: rgba(220, 92, 87, 0.42);
 }
 
+.auth-connected.is-disconnected {
+  background: rgba(152, 162, 179, 0.08);
+  border-color: var(--border-strong);
+}
+
 .auth-connected-actions {
   display: flex;
   flex-wrap: wrap;

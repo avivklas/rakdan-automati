@@ -367,3 +367,76 @@ func TestRefreshTokenAndPersistence(t *testing.T) {
 	}
 }
 
+func TestDisconnectAndReconnectPersistence(t *testing.T) {
+	mockToken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "cc-reconnected-token",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	}))
+	defer mockToken.Close()
+
+	tokenPath := filepath.Join(t.TempDir(), "spotify_token.json")
+	mgr := NewManager(tokenPath)
+	mgr.tokenURL = mockToken.URL
+
+	if _, err := mgr.StartOAuthFlowWithOptions("my-client-id", "my-client-secret", "https://example.com/callback", "", false); err != nil {
+		t.Fatalf("StartOAuthFlowWithOptions failed: %v", err)
+	}
+	if err := mgr.InjectToken(context.Background(), "active-access-token", "active-refresh-token", 3600); err != nil {
+		t.Fatalf("InjectToken failed: %v", err)
+	}
+	if !mgr.Status().Authenticated {
+		t.Fatalf("expected authenticated before disconnect")
+	}
+
+	// Disconnect(false) clears active session/tokens but preserves Client ID/Secret/RedirectURL on disk.
+	if err := mgr.Disconnect(false); err != nil {
+		t.Fatalf("Disconnect(false) failed: %v", err)
+	}
+	st := mgr.Status()
+	if st.Authenticated || st.HasRefreshToken || st.ClientID != "my-client-id" || !st.HasClientCred || st.RedirectURL != "https://example.com/callback" {
+		t.Fatalf("unexpected status after Disconnect(false): %+v", st)
+	}
+
+	// Reload from disk: still disconnected, yet saved credentials remain ready for 1-click reconnect.
+	reloaded := NewManager(tokenPath)
+	reloaded.tokenURL = mockToken.URL
+	rst := reloaded.Status()
+	if rst.Authenticated || rst.ClientID != "my-client-id" || !rst.HasClientCred || rst.RedirectURL != "https://example.com/callback" {
+		t.Fatalf("unexpected status after reload from disk: %+v", rst)
+	}
+
+	// OAuth reconnect with show_dialog=true reuses saved client ID & redirect URL.
+	reconnectURL, err := reloaded.StartOAuthFlowWithOptions("", "", "", "http://192.168.1.50:8080", true)
+	if err != nil {
+		t.Fatalf("StartOAuthFlowWithOptions reconnect failed: %v", err)
+	}
+	if !strings.Contains(reconnectURL, "client_id=my-client-id") ||
+		!strings.Contains(reconnectURL, "show_dialog=true") ||
+		!strings.Contains(reconnectURL, "code_challenge_method=S256") {
+		t.Fatalf("unexpected reconnect OAuth URL: %s", reconnectURL)
+	}
+
+	// Client Credentials reconnect also reuses saved client ID & secret when omitted.
+	if err := reloaded.AuthenticateClientCredentials(context.Background(), "", ""); err != nil {
+		t.Fatalf("AuthenticateClientCredentials reconnect failed: %v", err)
+	}
+	if !reloaded.Status().Authenticated || reloaded.Status().Method != "client_credentials" {
+		t.Fatalf("expected authenticated via client_credentials after reconnect, got %+v", reloaded.Status())
+	}
+
+	// Disconnect(true) forgets saved credentials and removes the token file from disk.
+	if err := reloaded.Disconnect(true); err != nil {
+		t.Fatalf("Disconnect(true) failed: %v", err)
+	}
+	fst := reloaded.Status()
+	if fst.Authenticated || fst.ClientID != "" || fst.HasClientCred || fst.RedirectURL != "" {
+		t.Fatalf("expected all credentials cleared after Disconnect(true), got %+v", fst)
+	}
+	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected token file removed after Disconnect(true), stat err=%v", err)
+	}
+}

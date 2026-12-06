@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -86,6 +87,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/callback", s.handleSpotifyCallback)
 	s.mux.HandleFunc("/api/auth/spotify", s.handleSpotifyAuth)
 	s.mux.HandleFunc("/api/auth/spotify/refresh", s.handleSpotifyRefresh)
+	s.mux.HandleFunc("/api/auth/spotify/reconnect", s.handleSpotifyReconnect)
+	s.mux.HandleFunc("/api/auth/spotify/disconnect", s.handleSpotifyLogout)
 	s.mux.HandleFunc("/api/auth/spotify/logout", s.handleSpotifyLogout)
 
 	// Engine status, Spotify Connect speakers & playlist management.
@@ -145,16 +148,40 @@ func isHTTPSRequest(r *http.Request) bool {
 }
 
 type spotifyAuthRequest struct {
-	Mode         string `json:"mode"` // "client_credentials", "oauth", "callback", "token", or "refresh"
+	Mode         string `json:"mode"` // "client_credentials", "oauth", "reconnect", "callback", "token", or "refresh"
 	ClientID     string `json:"client_id"`
 	ClientSecret string `json:"client_secret"`
 	RedirectURL  string `json:"redirect_url"`
 	ReturnOrigin string `json:"return_origin"`
+	ShowDialog   bool   `json:"show_dialog"`
 	CallbackURL  string `json:"callback_url"`
 	Code         string `json:"code"`
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
 	ExpiresIn    int    `json:"expires_in"`
+}
+
+func (s *Server) resolveOAuthRedirect(r *http.Request, redirectURL, returnOrigin string) (string, string) {
+	httpsReq := isHTTPSRequest(r)
+	redirectURL = strings.TrimSpace(redirectURL)
+	if redirectURL == "" {
+		if httpsReq {
+			redirectURL = fmt.Sprintf("https://%s/callback", r.Host)
+		} else {
+			// Use trusted static GitHub Pages HTTPS callback relay by default so Spotify
+			// always sees a valid https:// redirect URI without requiring TLS on the Pi.
+			redirectURL = spotifyclient.DefaultHTTPSCallbackURL
+		}
+	}
+	returnOrigin = strings.TrimSpace(returnOrigin)
+	if returnOrigin == "" && r.Host != "" {
+		scheme := "http"
+		if httpsReq {
+			scheme = "https"
+		}
+		returnOrigin = fmt.Sprintf("%s://%s", scheme, r.Host)
+	}
+	return redirectURL, returnOrigin
 }
 
 func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
@@ -230,27 +257,10 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 			"auth":   s.spotify.Status(),
 		})
 
-	case "oauth":
-		httpsReq := isHTTPSRequest(r)
-		redirectURL := strings.TrimSpace(req.RedirectURL)
-		if redirectURL == "" {
-			if httpsReq {
-				redirectURL = fmt.Sprintf("https://%s/callback", r.Host)
-			} else {
-				// Use trusted static GitHub Pages HTTPS callback relay by default so Spotify
-				// always sees a valid https:// redirect URI without requiring TLS on the Pi.
-				redirectURL = spotifyclient.DefaultHTTPSCallbackURL
-			}
-		}
-		returnOrigin := strings.TrimSpace(req.ReturnOrigin)
-		if returnOrigin == "" && r.Host != "" {
-			scheme := "http"
-			if httpsReq {
-				scheme = "https"
-			}
-			returnOrigin = fmt.Sprintf("%s://%s", scheme, r.Host)
-		}
-		authURL, err := s.spotify.StartOAuthFlowWithReturn(req.ClientID, req.ClientSecret, redirectURL, returnOrigin)
+	case "oauth", "reconnect":
+		showDialog := req.ShowDialog || mode == "reconnect"
+		redirectURL, returnOrigin := s.resolveOAuthRedirect(r, req.RedirectURL, req.ReturnOrigin)
+		authURL, err := s.spotify.StartOAuthFlowWithOptions(req.ClientID, req.ClientSecret, redirectURL, returnOrigin, showDialog)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -259,10 +269,11 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 			"auth_url":     authURL,
 			"redirect_url": redirectURL,
 			"uses_pkce":    true,
+			"show_dialog":  showDialog,
 		})
 
 	default:
-		writeError(w, http.StatusBadRequest, "mode must be 'client_credentials', 'oauth', 'callback', 'token', or 'refresh'")
+		writeError(w, http.StatusBadRequest, "mode must be 'client_credentials', 'oauth', 'reconnect', 'callback', 'token', or 'refresh'")
 	}
 }
 
@@ -286,6 +297,59 @@ func (s *Server) handleSpotifyRefresh(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type spotifyReconnectRequest struct {
+	Mode         string `json:"mode"` // "oauth" (default) or "client_credentials"
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
+	RedirectURL  string `json:"redirect_url"`
+	ReturnOrigin string `json:"return_origin"`
+	ShowDialog   *bool  `json:"show_dialog"`
+}
+
+func (s *Server) handleSpotifyReconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req spotifyReconnectRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "client_credentials" {
+		if err := s.spotify.AuthenticateClientCredentials(r.Context(), req.ClientID, req.ClientSecret); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "authenticated",
+			"auth":   s.spotify.Status(),
+		})
+		return
+	}
+
+	showDialog := true
+	if req.ShowDialog != nil {
+		showDialog = *req.ShowDialog
+	}
+	redirectURL, returnOrigin := s.resolveOAuthRedirect(r, req.RedirectURL, req.ReturnOrigin)
+	authURL, err := s.spotify.StartOAuthFlowWithOptions(req.ClientID, req.ClientSecret, redirectURL, returnOrigin, showDialog)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auth_url":     authURL,
+		"redirect_url": redirectURL,
+		"uses_pkce":    true,
+		"show_dialog":  showDialog,
+	})
+}
+
 func (s *Server) handleSpotifyCallback(w http.ResponseWriter, r *http.Request) {
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
 		http.Redirect(w, r, "/?auth_error="+url.QueryEscape(errParam), http.StatusFound)
@@ -298,13 +362,31 @@ func (s *Server) handleSpotifyCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/?auth=ok", http.StatusFound)
 }
 
+type spotifyDisconnectRequest struct {
+	ForgetCredentials bool `json:"forget_credentials"`
+}
+
 func (s *Server) handleSpotifyLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	_ = s.spotify.Clear()
-	writeJSON(w, http.StatusOK, map[string]any{"status": "disconnected", "auth": s.spotify.Status()})
+	var req spotifyDisconnectRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+	}
+	if err := s.spotify.Disconnect(req.ForgetCredentials); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "disconnected",
+		"forget_credentials": req.ForgetCredentials,
+		"auth":               s.spotify.Status(),
+	})
 }
 
 func (s *Server) handleListPlaylists(w http.ResponseWriter, r *http.Request) {

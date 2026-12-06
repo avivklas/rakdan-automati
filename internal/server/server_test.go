@@ -437,3 +437,63 @@ func TestSpotifyRefreshEndpoint(t *testing.T) {
 	}
 }
 
+func TestSpotifyDisconnectAndReconnectEndpoints(t *testing.T) {
+	sink := audio.NewClockedNullSink(audio.DefaultSampleRate, audio.DefaultChannels, true)
+	mixer := audio.NewAudioMixer(audio.DefaultSampleRate, sink)
+	worker := audio.NewAnalysisWorker(audio.NewSynthDemoSource(), audio.NewAnalyzer())
+	sp := spotifyclient.NewManager("")
+	ctrl := dj.NewController(audio.NewMixerAdapter(context.Background(), mixer), audio.NewAnalysisAdapter(worker), sp)
+	srv := New(ctrl, sp, audio.NewMonitorHub())
+
+	if err := sp.InjectTokenWithClient(context.Background(), "tok-123", "ref-123", "saved-client-id", "", 3600); err != nil {
+		t.Fatalf("InjectTokenWithClient failed: %v", err)
+	}
+	if !sp.Status().Authenticated {
+		t.Fatalf("expected authenticated before disconnect")
+	}
+
+	// 1. Disconnect without forgetting credentials keeps client_id for 1-click reconnect.
+	disRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(disRec, httptest.NewRequest(http.MethodPost, "/api/auth/spotify/disconnect", strings.NewReader(`{}`)))
+	if disRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/auth/spotify/disconnect returned %d body=%s", disRec.Code, disRec.Body.String())
+	}
+	if sp.Status().Authenticated || sp.Status().ClientID != "saved-client-id" {
+		t.Fatalf("unexpected auth status after disconnect: %+v", sp.Status())
+	}
+
+	// 2. Reconnect with empty payload reuses saved client_id and sets show_dialog=true.
+	reconnRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(reconnRec, httptest.NewRequest(http.MethodPost, "/api/auth/spotify/reconnect", strings.NewReader(`{}`)))
+	if reconnRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/auth/spotify/reconnect returned %d body=%s", reconnRec.Code, reconnRec.Body.String())
+	}
+	var reconnBody map[string]any
+	if err := json.NewDecoder(reconnRec.Body).Decode(&reconnBody); err != nil {
+		t.Fatalf("decode reconnect response: %v", err)
+	}
+	authURL, _ := reconnBody["auth_url"].(string)
+	if reconnBody["show_dialog"] != true ||
+		!strings.Contains(authURL, "show_dialog=true") ||
+		!strings.Contains(authURL, "client_id=saved-client-id") ||
+		!strings.Contains(authURL, "code_challenge_method=S256") {
+		t.Fatalf("unexpected reconnect response: %+v", reconnBody)
+	}
+
+	// 3. Disconnect with forget_credentials=true clears saved client_id.
+	forgetRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(forgetRec, httptest.NewRequest(http.MethodPost, "/api/auth/spotify/disconnect", strings.NewReader(`{"forget_credentials":true}`)))
+	if forgetRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/auth/spotify/disconnect(forget) returned %d body=%s", forgetRec.Code, forgetRec.Body.String())
+	}
+	if sp.Status().ClientID != "" {
+		t.Fatalf("expected empty ClientID after forget_credentials=true, got %q", sp.Status().ClientID)
+	}
+
+	// 4. Reconnect after forgetting credentials returns 400.
+	reconnErrRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(reconnErrRec, httptest.NewRequest(http.MethodPost, "/api/auth/spotify/reconnect", strings.NewReader(`{}`)))
+	if reconnErrRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when reconnecting without client_id, got %d body=%s", reconnErrRec.Code, reconnErrRec.Body.String())
+	}
+}
