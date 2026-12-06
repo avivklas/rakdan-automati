@@ -1,6 +1,7 @@
 package dj
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -215,5 +216,320 @@ func TestSelectHarmonicBeatRatio(t *testing.T) {
 	}
 	if mashPlan.IncomingStart >= in.BeatCueIn {
 		t.Errorf("expected harmonic mashup IncomingStart (%v) < BeatCueIn (%v)", mashPlan.IncomingStart, in.BeatCueIn)
+	}
+}
+
+func TestPreRampTargetAndLeadDuration(t *testing.T) {
+	// 1. Exact BPM match -> unity target, zero lead duration.
+	if r := PreRampTargetRatio(124, 124, 1, 1); math.Abs(r-1.0) > 1e-6 {
+		t.Errorf("expected 1.0 for matching BPMs, got %.6f", r)
+	}
+	if d := PreRampLeadDuration(124, 124, 1, 1); d != 0 {
+		t.Errorf("expected 0 lead duration for matching BPMs, got %v", d)
+	}
+
+	// 2. Modest 122 -> 128 BPM (+4.9%): full pre-ramp target within MaxPreRampLogShift.
+	r := PreRampTargetRatio(122, 128, 1, 1)
+	want := 128.0 / 122.0
+	if math.Abs(r-want) > 1e-4 {
+		t.Errorf("PreRampTargetRatio(122,128) = %.5f, want %.5f", r, want)
+	}
+	lead := PreRampLeadDuration(122, 128, 1, 1)
+	if lead < 20*time.Second || lead > 40*time.Second {
+		t.Errorf("PreRampLeadDuration(122,128) = %v, expected gentle 20..40s runway", lead)
+	}
+
+	// 3. Large 120 -> 132 BPM (+10%): capped to ±MaxPreRampLogShift so solo outgoing stays natural.
+	rBig := PreRampTargetRatio(120, 132, 1, 1)
+	maxAllowed := math.Exp(MaxPreRampLogShift)
+	if math.Abs(rBig-maxAllowed) > 1e-4 {
+		t.Errorf("expected large gap pre-ramp capped at %.5f, got %.5f", maxAllowed, rBig)
+	}
+
+	// 4. Harmonic 3:4 ratio (128 -> 96 BPM): exact harmonic alignment requires zero pre-ramp.
+	if rHarm := PreRampTargetRatio(128, 96, 3, 4); math.Abs(rHarm-1.0) > 1e-6 {
+		t.Errorf("expected 1.0 for exact 3:4 harmonic alignment, got %.6f", rHarm)
+	}
+	if dHarm := PreRampLeadDuration(128, 96, 3, 4); dHarm != 0 {
+		t.Errorf("expected 0 lead duration for exact 3:4 harmonic alignment, got %v", dHarm)
+	}
+}
+
+func makeConstantCurve(n int, v float64) []float64 {
+	c := make([]float64, n)
+	for i := range c {
+		c[i] = v
+	}
+	return c
+}
+
+func setCurveWindow(curve []float64, dur, start, end time.Duration, v float64) {
+	n := len(curve)
+	if n == 0 || dur <= 0 {
+		return
+	}
+	for i := 0; i < n; i++ {
+		ts := time.Duration(float64(i) / float64(n-1) * float64(dur))
+		if ts >= start && ts <= end {
+			curve[i] = v
+		}
+	}
+}
+
+func TestMixPointOptimizerFindsLowMelodySnappyPocket(t *testing.T) {
+	// Outgoing 180s track (120 BPM, Key 8A):
+	//   12..130s: full beat + heavy vocals
+	//   130..146s: clean instrumental drum pocket (Beat=0.90, Melody=0.08)
+	//   146..162s: loud final vocal chorus (Beat=0.85, Melody=0.92) right before BeatCueOut (162s)
+	//   162..180s: beatless outro
+	dur := 180 * time.Second
+	outEnergy := makeConstantCurve(180, 0.85)
+	setCurveWindow(outEnergy, dur, 0, 12*time.Second, 0.30)
+	setCurveWindow(outEnergy, dur, 162*time.Second, dur, 0.25)
+
+	outBeat := makeConstantCurve(180, 0.88)
+	setCurveWindow(outBeat, dur, 0, 12*time.Second, 0.05)
+	setCurveWindow(outBeat, dur, 162*time.Second, dur, 0.05)
+
+	outMel := makeConstantCurve(180, 0.88)
+	setCurveWindow(outMel, dur, 130*time.Second, 146*time.Second, 0.08) // clean instrumental pocket!
+
+	out := TrackMetadata{
+		ID:            "out-vocal",
+		BPM:           120.0,
+		Key:           "8A",
+		Duration:      dur,
+		EnergyCurve:   outEnergy,
+		BeatCurve:     outBeat,
+		MelodyCurve:   outMel,
+		OptimalCueIn:  12 * time.Second,
+		OptimalCueOut: 162 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    162 * time.Second,
+		HasBeat:       true,
+	}
+
+	// Incoming 180s track (124 BPM, clashing Key 2B): starts with vocals right at BeatCueIn=12s.
+	inEnergy := makeConstantCurve(180, 0.85)
+	setCurveWindow(inEnergy, dur, 0, 12*time.Second, 0.25)
+	inBeat := makeConstantCurve(180, 0.90)
+	setCurveWindow(inBeat, dur, 0, 12*time.Second, 0.05)
+	inMel := makeConstantCurve(180, 0.82)
+
+	in := TrackMetadata{
+		ID:            "in-vocal",
+		BPM:           124.0,
+		Key:           "2B",
+		Duration:      dur,
+		EnergyCurve:   inEnergy,
+		BeatCurve:     inBeat,
+		MelodyCurve:   inMel,
+		OptimalCueIn:  12 * time.Second,
+		OptimalCueOut: 164 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    164 * time.Second,
+		MelodyCueIn:   12 * time.Second,
+		HasBeat:       true,
+	}
+
+	plan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyKeepTheBeat)
+
+	// Should choose a snappy transition (<= 4 bars) inside the clean 130..146s instrumental pocket,
+	// avoiding the clashing 146..162s final vocal chorus!
+	if plan.TransitionBars > 4 {
+		t.Errorf("expected snappy transition (<= 4 bars) on clashing vocal tracks, got %d bars", plan.TransitionBars)
+	}
+	mixEnd := plan.TriggerTime + time.Duration(float64(plan.TransitionBars*4)*(60.0/out.BPM)*float64(time.Second))
+	if plan.TriggerTime < 128*time.Second || mixEnd > 148*time.Second {
+		t.Errorf("expected mix window [%v .. %v] to target clean instrumental pocket [130s..146s], not vocal chorus [146s..162s]",
+			plan.TriggerTime, mixEnd)
+	}
+	if plan.IncomingStart < in.BeatCueIn {
+		t.Errorf("KeepTheBeat must never cue incoming before BeatCueIn (%v), got %v", in.BeatCueIn, plan.IncomingStart)
+	}
+}
+
+func TestMixPointOptimizerPrefersSnappyDropAtSectionBoundary(t *testing.T) {
+	dur := 180 * time.Second
+	outEnergy := makeConstantCurve(180, 0.88)
+	setCurveWindow(outEnergy, dur, 0, 8*time.Second, 0.25)
+	setCurveWindow(outEnergy, dur, 148*time.Second, dur, 0.30)
+
+	outBeat := makeConstantCurve(180, 0.90)
+	setCurveWindow(outBeat, dur, 0, 8*time.Second, 0.05)
+	setCurveWindow(outBeat, dur, 148*time.Second, dur, 0.05)
+
+	outMel := makeConstantCurve(180, 0.55)
+	setCurveWindow(outMel, dur, 140*time.Second, 148*time.Second, 0.12)
+
+	out := TrackMetadata{
+		ID:          "out-drop",
+		BPM:         120.0,
+		Key:         "8A",
+		Duration:    dur,
+		EnergyCurve: outEnergy,
+		BeatCurve:   outBeat,
+		MelodyCurve: outMel,
+		Segments: []AudioSegment{
+			{Start: 0, Duration: 8 * time.Second, Type: "low_energy"},
+			{Start: 8 * time.Second, Duration: 140 * time.Second, Type: "peak"},
+			{Start: 148 * time.Second, Duration: 32 * time.Second, Type: "outro"},
+		},
+		OptimalCueIn:  8 * time.Second,
+		OptimalCueOut: 148 * time.Second,
+		BeatCueIn:     8 * time.Second,
+		BeatCueOut:    148 * time.Second,
+		HasBeat:       true,
+	}
+
+	inEnergy := makeConstantCurve(180, 0.90)
+	setCurveWindow(inEnergy, dur, 0, 12*time.Second, 0.25)
+	inBeat := makeConstantCurve(180, 0.92)
+	setCurveWindow(inBeat, dur, 0, 12*time.Second, 0.05)
+	inMel := makeConstantCurve(180, 0.20)
+
+	in := TrackMetadata{
+		ID:          "in-drop",
+		BPM:         124.0,
+		Key:         "3B",
+		Duration:    dur,
+		EnergyCurve: inEnergy,
+		BeatCurve:   inBeat,
+		MelodyCurve: inMel,
+		Segments: []AudioSegment{
+			{Start: 0, Duration: 12 * time.Second, Type: "low_energy"},
+			{Start: 12 * time.Second, Duration: 148 * time.Second, Type: "peak"},
+			{Start: 160 * time.Second, Duration: 20 * time.Second, Type: "outro"},
+		},
+		OptimalCueIn:  12 * time.Second,
+		OptimalCueOut: 160 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    160 * time.Second,
+		HasBeat:       true,
+	}
+
+	plan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyConservative)
+	if plan.TransitionBars != 2 && plan.TransitionBars != 4 {
+		t.Errorf("expected snappy 2 or 4 bar drop at crisp peak->outro boundary, got %d bars", plan.TransitionBars)
+	}
+	mixEnd := plan.TriggerTime + time.Duration(float64(plan.TransitionBars*4)*(60.0/out.BPM)*float64(time.Second))
+	if mixEnd < 145*time.Second || mixEnd > 150*time.Second {
+		t.Errorf("expected transition end (%v) to land right on peak->outro boundary (~148s)", mixEnd)
+	}
+}
+
+func TestMixPointOptimizerMashupPrefersCleanOutgoingDrumBed(t *testing.T) {
+	dur := 180 * time.Second
+	outEnergy := makeConstantCurve(180, 0.85)
+	outBeat := makeConstantCurve(180, 0.90)
+	setCurveWindow(outBeat, dur, 0, 12*time.Second, 0.05)
+	setCurveWindow(outBeat, dur, 160*time.Second, dur, 0.05)
+
+	// Outgoing has a clean 12s instrumental drum pocket (128..140s) followed by heavy vocals (140..160s).
+	outMel := makeConstantCurve(180, 0.88)
+	setCurveWindow(outMel, dur, 128*time.Second, 140*time.Second, 0.06)
+
+	out := TrackMetadata{
+		ID:            "out-mash",
+		BPM:           120.0,
+		Key:           "8A",
+		Duration:      dur,
+		EnergyCurve:   outEnergy,
+		BeatCurve:     outBeat,
+		MelodyCurve:   outMel,
+		OptimalCueIn:  12 * time.Second,
+		OptimalCueOut: 160 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    160 * time.Second,
+		HasBeat:       true,
+	}
+
+	// Incoming has an 8s (4-bar) beatless vocal intro (4..12s) leading directly into BeatCueIn (12s).
+	inEnergy := makeConstantCurve(180, 0.85)
+	inBeat := makeConstantCurve(180, 0.92)
+	setCurveWindow(inBeat, dur, 0, 12*time.Second, 0.02)
+	inMel := makeConstantCurve(180, 0.85)
+	setCurveWindow(inMel, dur, 0, 4*time.Second, 0.05)
+
+	in := TrackMetadata{
+		ID:            "in-mash",
+		BPM:           120.0,
+		Key:           "8A",
+		Duration:      dur,
+		EnergyCurve:   inEnergy,
+		BeatCurve:     inBeat,
+		MelodyCurve:   inMel,
+		OptimalCueIn:  4 * time.Second,
+		OptimalCueOut: 160 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    160 * time.Second,
+		MelodyCueIn:   4 * time.Second,
+		HasBeat:       true,
+	}
+
+	plan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyMashup)
+	if plan.IncomingStart >= in.BeatCueIn {
+		t.Errorf("expected Mashup to cue vocal lead-in before BeatCueIn (12s), got %v", plan.IncomingStart)
+	}
+	mixEnd := plan.TriggerTime + time.Duration(float64(plan.TransitionBars*4)*(60.0/out.BPM)*float64(time.Second))
+	if plan.TriggerTime < 126*time.Second || mixEnd > 142*time.Second {
+		t.Errorf("expected Mashup to overlay incoming vocals on outgoing clean drum bed [128..140s], got [%v .. %v]",
+			plan.TriggerTime, mixEnd)
+	}
+}
+
+func TestMixPointOptimizerKeepTheBeatAvoidsBeatlessBreakdown(t *testing.T) {
+	dur := 180 * time.Second
+	outEnergy := makeConstantCurve(180, 0.85)
+	outBeat := makeConstantCurve(180, 0.90)
+	setCurveWindow(outBeat, dur, 0, 12*time.Second, 0.05)
+	// Beatless breakdown from 128..144s (even though melody is quiet there, KeepTheBeat MUST NOT mix in it!).
+	setCurveWindow(outBeat, dur, 128*time.Second, 144*time.Second, 0.02)
+	setCurveWindow(outBeat, dur, 162*time.Second, dur, 0.02)
+
+	outMel := makeConstantCurve(180, 0.65)
+	setCurveWindow(outMel, dur, 128*time.Second, 144*time.Second, 0.05)
+
+	out := TrackMetadata{
+		ID:            "out-break",
+		BPM:           120.0,
+		Key:           "8A",
+		Duration:      dur,
+		EnergyCurve:   outEnergy,
+		BeatCurve:     outBeat,
+		MelodyCurve:   outMel,
+		OptimalCueIn:  12 * time.Second,
+		OptimalCueOut: 162 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    162 * time.Second,
+		HasBeat:       true,
+	}
+
+	inBeat := makeConstantCurve(180, 0.90)
+	setCurveWindow(inBeat, dur, 0, 12*time.Second, 0.02)
+	in := TrackMetadata{
+		ID:            "in-solid",
+		BPM:           120.0,
+		Key:           "8A",
+		Duration:      dur,
+		EnergyCurve:   makeConstantCurve(180, 0.85),
+		BeatCurve:     inBeat,
+		MelodyCurve:   makeConstantCurve(180, 0.30),
+		OptimalCueIn:  12 * time.Second,
+		OptimalCueOut: 162 * time.Second,
+		BeatCueIn:     12 * time.Second,
+		BeatCueOut:    162 * time.Second,
+		HasBeat:       true,
+	}
+
+	plan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyKeepTheBeat)
+	mixEnd := plan.TriggerTime + time.Duration(float64(plan.TransitionBars*4)*(60.0/out.BPM)*float64(time.Second))
+	avgBeat, minBeat, _ := curveRangeStats(out.BeatCurve, out.Duration, plan.TriggerTime, mixEnd)
+	if avgBeat < 0.50 || minBeat < 0.25 {
+		t.Errorf("KeepTheBeat chose window [%v .. %v] inside beatless breakdown (avgBeat=%.2f minBeat=%.2f)",
+			plan.TriggerTime, mixEnd, avgBeat, minBeat)
+	}
+	if plan.IncomingStart < in.BeatCueIn {
+		t.Errorf("KeepTheBeat cued incoming before BeatCueIn: got %v, want >= %v", plan.IncomingStart, in.BeatCueIn)
 	}
 }
