@@ -65,9 +65,21 @@
         </div>
         <div class="auth-connected-actions">
           <button id="btn-auth-refresh" class="btn btn-subtle" type="button">Refresh Token</button>
-          <button id="btn-auth-reauth" class="btn btn-primary hidden" type="button">Re-authorize</button>
+          <button id="btn-auth-reauth" class="btn btn-subtle" type="button">Reconnect</button>
           <button id="btn-auth-upgrade" class="btn btn-primary hidden" type="button">Upgrade to Full Account</button>
           <button id="btn-auth-logout" class="btn btn-danger-outline" type="button">Disconnect</button>
+        </div>
+      </div>
+
+      <div id="auth-disconnected-bar" class="auth-connected is-disconnected hidden">
+        <div>
+          <strong id="auth-disconnected-title">Spotify Disconnected</strong>
+          <span id="auth-disconnected-detail" class="mono"></span>
+        </div>
+        <div class="auth-connected-actions">
+          <button id="btn-auth-reconnect" class="btn btn-primary" type="button">Reconnect Spotify</button>
+          <button id="btn-auth-reconnect-cc" class="btn btn-subtle hidden" type="button">Reconnect App Key</button>
+          <button id="btn-auth-forget" class="btn btn-danger-outline" type="button">Forget Credentials</button>
         </div>
       </div>
 

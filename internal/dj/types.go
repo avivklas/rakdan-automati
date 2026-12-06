@@ -218,7 +218,8 @@ type AuthStatus struct {
 	CanListLibrary  bool   `json:"can_list_library"`
 	Method          string `json:"method,omitempty"` // "client_credentials", "oauth_pkce", "token", or ""
 	UserDisplay     string `json:"user_display,omitempty"`
-	ClientID        string `json:"client_id,omitempty"` // Public OAuth Client ID (never contains secret)
+	ClientID        string `json:"client_id,omitempty"`    // Public OAuth Client ID (never contains secret)
+	RedirectURL     string `json:"redirect_url,omitempty"` // Saved OAuth redirect URI
 	HasClientCred   bool   `json:"has_client_credentials"`
 	HasRefreshToken bool   `json:"has_refresh_token"`
 	TokenExpired    bool   `json:"token_expired,omitempty"`

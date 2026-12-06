@@ -488,6 +488,22 @@
     connBar.classList.toggle("is-app-only", isAppOnly && !isExpired);
     $("btn-auth-upgrade").classList.toggle("hidden", !isAppOnly);
 
+    const disconnBar = $("auth-disconnected-bar");
+    if (disconnBar) {
+      const showDisconnected = Boolean(!auth.authenticated && auth.client_id);
+      disconnBar.classList.toggle("hidden", !showDisconnected);
+      if (showDisconnected) {
+        const detailEl = $("auth-disconnected-detail");
+        if (detailEl) {
+          detailEl.textContent = `Saved Client ID: ${auth.client_id} · Click Reconnect to sign in again or switch accounts`;
+        }
+        const reconnectCCBtn = $("btn-auth-reconnect-cc");
+        if (reconnectCCBtn) {
+          reconnectCCBtn.classList.toggle("hidden", !auth.has_client_credentials);
+        }
+      }
+    }
+
     const refreshBtn = $("btn-auth-refresh");
     if (refreshBtn) {
       const canRefresh = Boolean(auth.authenticated && (auth.has_refresh_token || auth.method === "client_credentials"));
@@ -495,8 +511,11 @@
     }
     const reauthBtn = $("btn-auth-reauth");
     if (reauthBtn) {
-      const showReauth = Boolean(auth.authenticated && auth.client_id && (isExpired || (!auth.has_refresh_token && auth.method !== "client_credentials")));
+      const showReauth = Boolean(auth.authenticated && !isAppOnly);
+      const urgentReauth = Boolean(isExpired || (!auth.has_refresh_token && !isAppOnly));
       reauthBtn.classList.toggle("hidden", !showReauth);
+      reauthBtn.className = urgentReauth ? "btn btn-primary" : "btn btn-subtle";
+      reauthBtn.textContent = urgentReauth ? "Re-authorize" : "Reconnect";
     }
 
     if (auth.authenticated) {
@@ -571,8 +590,11 @@
         $("btn-toggle-library").setAttribute("aria-expanded", "true");
         loadUserPlaylists();
         loadSpotifyDevices();
-      } else if (!$("library-browser").classList.contains("hidden") && !isExpired) {
-        loadUserPlaylists();
+      } else {
+        loadSpotifyDevices();
+        if (!$("library-browser").classList.contains("hidden") && !isExpired) {
+          loadUserPlaylists();
+        }
       }
     } else if (libraryLoaded && !$("library-browser").classList.contains("hidden") && (snap.playlist_uri || "") !== lastRenderedLibraryURI) {
       lastRenderedLibraryURI = snap.playlist_uri || "";
@@ -839,44 +861,107 @@
     });
   }
 
+  async function startSpotifyReconnect(triggerBtn) {
+    const fb = $("auth-feedback");
+    const clientID = ($("input-client-id").value || (lastSnapshot && lastSnapshot.auth && lastSnapshot.auth.client_id) || "").trim();
+    if (!clientID) {
+      switchAuthTab("oauth");
+      $("input-client-id").focus();
+      setFeedback(fb, "Enter your Spotify Client ID below and click Authorize with Spotify.", "error");
+      return;
+    }
+    const redirectUri = $("input-redirect-uri").value.trim() || DEFAULT_HTTPS_CALLBACK;
+    if (triggerBtn) triggerBtn.disabled = true;
+    setFeedback(fb, "Starting Spotify OAuth reconnection...", "");
+    try {
+      const data = await postJSON("/api/auth/spotify/reconnect", {
+        mode: "oauth",
+        client_id: clientID,
+        client_secret: $("input-client-secret").value.trim(),
+        redirect_url: redirectUri,
+        return_origin: window.location.origin,
+        show_dialog: true,
+      });
+      if (data.auth_url) {
+        const autoReturn =
+          redirectUri.startsWith(window.location.origin) ||
+          redirectUri === DEFAULT_HTTPS_CALLBACK;
+        if (autoReturn) {
+          setFeedback(fb, "Redirecting to Spotify login...", "ok");
+          window.location.href = data.auth_url;
+        } else {
+          window.open(data.auth_url, "_blank", "noopener");
+          switchAuthTab("oauth");
+          setFeedback(fb, "Spotify login opened in a new tab. Paste the redirected callback URL below.", "ok");
+        }
+      }
+    } catch (err) {
+      setFeedback(fb, err.message, "error");
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function disconnectSpotify(forgetCredentials, triggerBtn) {
+    const fb = $("auth-feedback");
+    if (triggerBtn) triggerBtn.disabled = true;
+    setFeedback(fb, forgetCredentials ? "Clearing saved Spotify credentials..." : "Disconnecting Spotify...", "");
+    try {
+      await postJSON("/api/auth/spotify/disconnect", {
+        forget_credentials: Boolean(forgetCredentials),
+      });
+      authExpiredNotified = false;
+      libraryPlaylists = [];
+      libraryLoaded = false;
+      libraryRequiresUserAuth = true;
+      libraryAuthMethod = "";
+      if (forgetCredentials) {
+        if ($("input-client-id")) $("input-client-id").value = "";
+        if ($("input-client-secret")) $("input-client-secret").value = "";
+        if ($("input-cc-client-id")) $("input-cc-client-id").value = "";
+        if ($("input-cc-client-secret")) $("input-cc-client-secret").value = "";
+        if ($("input-token-client-id")) $("input-token-client-id").value = "";
+        setFeedback(fb, "Disconnected and cleared saved Spotify credentials.", "");
+        showNotice("Spotify disconnected & credentials cleared", 4000);
+      } else {
+        setFeedback(fb, "Disconnected from Spotify. Click 'Reconnect Spotify' to sign in again or switch accounts.", "");
+        showNotice("Spotify disconnected", 4000);
+      }
+      loadSpotifyDevices();
+      if (!$("library-browser").classList.contains("hidden")) {
+        loadUserPlaylists();
+      }
+    } catch (err) {
+      setFeedback(fb, err.message, "error");
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
   const authReauthBtn = $("btn-auth-reauth");
   if (authReauthBtn) {
-    authReauthBtn.addEventListener("click", async () => {
+    authReauthBtn.addEventListener("click", () => startSpotifyReconnect(authReauthBtn));
+  }
+
+  const authReconnectBtn = $("btn-auth-reconnect");
+  if (authReconnectBtn) {
+    authReconnectBtn.addEventListener("click", () => startSpotifyReconnect(authReconnectBtn));
+  }
+
+  const authReconnectCCBtn = $("btn-auth-reconnect-cc");
+  if (authReconnectCCBtn) {
+    authReconnectCCBtn.addEventListener("click", async () => {
       const fb = $("auth-feedback");
-      const clientID = ($("input-client-id").value || (lastSnapshot && lastSnapshot.auth && lastSnapshot.auth.client_id) || "").trim();
-      if (!clientID) {
-        switchAuthTab("oauth");
-        $("input-client-id").focus();
-        setFeedback(fb, "Enter your Spotify Client ID below and click Authorize with Spotify.", "error");
-        return;
-      }
-      const redirectUri = $("input-redirect-uri").value.trim() || DEFAULT_HTTPS_CALLBACK;
-      authReauthBtn.disabled = true;
-      setFeedback(fb, "Starting Spotify OAuth re-authorization...", "");
+      authReconnectCCBtn.disabled = true;
+      setFeedback(fb, "Reconnecting Spotify App Key (Client Credentials)...", "");
       try {
-        const data = await postJSON("/api/auth/spotify", {
-          mode: "oauth",
-          client_id: clientID,
-          client_secret: $("input-client-secret").value.trim(),
-          redirect_url: redirectUri,
-          return_origin: window.location.origin,
-        });
-        if (data.auth_url) {
-          const autoReturn =
-            redirectUri.startsWith(window.location.origin) ||
-            redirectUri === DEFAULT_HTTPS_CALLBACK;
-          if (autoReturn) {
-            window.location.href = data.auth_url;
-          } else {
-            window.open(data.auth_url, "_blank", "noopener");
-            switchAuthTab("oauth");
-            setFeedback(fb, "Spotify login opened in a new tab. Paste the redirected callback URL below.", "ok");
-          }
-        }
+        await postJSON("/api/auth/spotify/reconnect", { mode: "client_credentials" });
+        setFeedback(fb, "Reconnected! You can now load public Spotify playlists.", "ok");
+        showNotice("Spotify App Key reconnected", 4000);
       } catch (err) {
         setFeedback(fb, err.message, "error");
       } finally {
-        authReauthBtn.disabled = false;
+        authReconnectCCBtn.disabled = false;
       }
     });
   }
@@ -886,14 +971,15 @@
     $("input-redirect-uri").focus();
   });
 
-  $("btn-auth-logout").addEventListener("click", async () => {
-    try {
-      await postJSON("/api/auth/spotify/logout");
-      setFeedback($("auth-feedback"), "Disconnected Spotify credentials.", "");
-    } catch (err) {
-      setFeedback($("auth-feedback"), err.message, "error");
-    }
-  });
+  const authLogoutBtn = $("btn-auth-logout");
+  if (authLogoutBtn) {
+    authLogoutBtn.addEventListener("click", () => disconnectSpotify(false, authLogoutBtn));
+  }
+
+  const authForgetBtn = $("btn-auth-forget");
+  if (authForgetBtn) {
+    authForgetBtn.addEventListener("click", () => disconnectSpotify(true, authForgetBtn));
+  }
 
   // Live Browser Audio Monitor
   $("btn-monitor").addEventListener("click", () => {

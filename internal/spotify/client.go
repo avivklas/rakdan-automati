@@ -231,6 +231,7 @@ func (m *Manager) Status() dj.AuthStatus {
 		Method:          m.method,
 		UserDisplay:     m.userDisplay,
 		ClientID:        m.clientID,
+		RedirectURL:     m.redirectURL,
 		HasClientCred:   m.clientID != "" && m.clientSecret != "",
 		HasRefreshToken: hasRefresh,
 		TokenExpired:    expired,
@@ -245,9 +246,20 @@ func (m *Manager) Status() dj.AuthStatus {
 // AuthenticateClientCredentials authenticates using Spotify's 2-legged OAuth2 Client
 // Credentials flow (no redirect URI, no browser login, no HTTPS required). Ideal for
 // headless Raspberry Pi setups loading public/shareable playlists.
+// If clientID or clientSecret are omitted, previously stored credentials are reused.
 func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, clientSecret string) error {
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
+
+	m.mu.RLock()
+	if clientID == "" {
+		clientID = m.clientID
+	}
+	if clientSecret == "" && clientID == m.clientID {
+		clientSecret = m.clientSecret
+	}
+	m.mu.RUnlock()
+
 	if clientID == "" || clientSecret == "" {
 		return errors.New("client_id and client_secret are required")
 	}
@@ -265,7 +277,7 @@ func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, c
 
 	src := &persistingTokenSource{mgr: m, base: cfg.TokenSource(context.Background())}
 	httpClient := oauth2.NewClient(context.Background(), src)
-	client := spotify.New(httpClient, spotify.WithRetry(true))
+	client := m.newSpotifyClient(httpClient)
 
 	m.mu.Lock()
 	m.clientID = clientID
@@ -297,6 +309,12 @@ func (m *Manager) StartOAuthFlow(clientID, clientSecret, redirectURL string) (st
 // signed CSRF state parameter so the static HTTPS relay (DefaultHTTPSCallbackURL) can
 // automatically redirect back to the user's Raspberry Pi /callback endpoint.
 func (m *Manager) StartOAuthFlowWithReturn(clientID, clientSecret, redirectURL, returnOrigin string) (string, error) {
+	return m.StartOAuthFlowWithOptions(clientID, clientSecret, redirectURL, returnOrigin, false)
+}
+
+// StartOAuthFlowWithOptions starts an OAuth2 PKCE flow with optional show_dialog=true
+// so users can force Spotify to display the approval / account-switch dialog on reconnect.
+func (m *Manager) StartOAuthFlowWithOptions(clientID, clientSecret, redirectURL, returnOrigin string, showDialog bool) (string, error) {
 	clientID = strings.TrimSpace(clientID)
 	clientSecret = strings.TrimSpace(clientSecret)
 	redirectURL = strings.TrimSpace(redirectURL)
@@ -308,6 +326,9 @@ func (m *Manager) StartOAuthFlowWithReturn(clientID, clientSecret, redirectURL, 
 	}
 	if clientSecret == "" && clientID == m.clientID {
 		clientSecret = m.clientSecret
+	}
+	if redirectURL == "" {
+		redirectURL = m.redirectURL
 	}
 	m.mu.RUnlock()
 
@@ -351,10 +372,13 @@ func (m *Manager) StartOAuthFlowWithReturn(clientID, clientSecret, redirectURL, 
 	_ = m.persistLocked()
 	m.mu.Unlock()
 
-	authURL := oauthCfg.AuthCodeURL(
-		state,
+	authURLOpts := []oauth2.AuthCodeOption{
 		oauth2.S256ChallengeOption(verifier),
-	)
+	}
+	if showDialog {
+		authURLOpts = append(authURLOpts, oauth2.SetAuthURLParam("show_dialog", "true"))
+	}
+	authURL := oauthCfg.AuthCodeURL(state, authURLOpts...)
 	return authURL, nil
 }
 
@@ -727,8 +751,11 @@ func (m *Manager) RunAutoRefresh(ctx context.Context) {
 	}
 }
 
-// Clear removes stored Spotify tokens from memory (and persistence file if present).
-func (m *Manager) Clear() error {
+// Disconnect revokes the active Spotify session in memory and on disk.
+// When forgetCredentials is false, saved app Client ID/Secret/Redirect URI are retained
+// (with tokens removed) so the user can reconnect with one click even after a restart.
+// When forgetCredentials is true, all saved app credentials and the token file are removed.
+func (m *Manager) Disconnect(forgetCredentials bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.token = nil
@@ -740,10 +767,27 @@ func (m *Manager) Clear() error {
 	m.pkceVerifier = ""
 	m.tokenExpired = false
 	m.authError = ""
+	if forgetCredentials {
+		m.clientID = ""
+		m.clientSecret = ""
+		m.redirectURL = ""
+		m.oauthCfg = nil
+		m.auth = nil
+	}
 	if m.tokenFile != "" {
-		_ = os.Remove(m.tokenFile)
+		if !forgetCredentials && m.clientID != "" {
+			return m.persistLocked()
+		}
+		if err := os.Remove(m.tokenFile); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
+}
+
+// Clear removes active Spotify tokens while keeping saved app Client ID/Secret for reconnect.
+func (m *Manager) Clear() error {
+	return m.Disconnect(false)
 }
 
 // ErrUserAuthRequired indicates the active Spotify credential does not represent
