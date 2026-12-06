@@ -34,12 +34,17 @@
   const DEFAULT_HTTPS_CALLBACK = "https://avivklas.github.io/rakdan-automati/callback.html";
 
   // Pre-fill a Spotify-compliant HTTPS Redirect URI:
-  // Uses the trusted GitHub Pages HTTPS relay on HTTP LAN setups (auto-bounces back to this Pi),
-  // or the Pi's own https://<host>/callback when built-in TLS is enabled.
+  // Uses the server's direct https://<host>/callback when accessed over HTTPS (swii.sh or built-in TLS),
+  // or the trusted GitHub Pages HTTPS relay on HTTP LAN setups (auto-bounces back to this Pi).
   const redirectInput = $("input-redirect-uri");
+  const authPanelHint = $("auth-panel-hint");
   if (redirectInput) {
     if (window.location.protocol === "https:") {
-      redirectInput.value = `${window.location.origin}/callback`;
+      const directCallback = `${window.location.origin}/callback`;
+      redirectInput.value = directCallback;
+      if (authPanelHint) {
+        authPanelHint.textContent = `HTTPS active — uses this server's direct callback (${directCallback}) for Spotify OAuth PKCE.`;
+      }
     } else {
       redirectInput.value = DEFAULT_HTTPS_CALLBACK;
     }

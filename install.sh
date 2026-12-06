@@ -9,17 +9,34 @@ set -euo pipefail
 #   curl -fsSL https://raw.githubusercontent.com/avivklas/rakdan-automati/main/install.sh | sudo bash
 #
 # Options (pass after `-s --`):
-#   --demo            Start automatically in Demo Party Set mode on boot
-#   --tls             Enable built-in HTTPS (auto-generated self-signed TLS cert on :8443)
-#   --no-raspotify    Skip automatic Raspotify (Spotify Connect speaker) installation
-#   --lan-discovery   Keep Spotify Connect speaker visible to other accounts on your Wi-Fi
-#   --version vX.Y.Z  Install a specific release tag instead of latest
-#   --uninstall       Stop, disable, and remove the service & binary
+#   --demo                    Start automatically in Demo Party Set mode on boot
+#   --tls                     Enable built-in HTTPS (auto-generated self-signed TLS cert on :8443)
+#   --swiish                  Expose Web Remote publicly over HTTPS via swii.sh
+#   --swiish-name NAME        swii.sh portal name (e.g. my-dj -> https://my-dj.swii.sh)
+#   --swiish-network ID       swii.sh overlay network / realm ID
+#   --swiish-token TOKEN      swii.sh swt1. capability token or shared token
+#   --swiish-gateway ADDR     swii.sh gateway address (default: swii.sh:5858)
+#   --swiish-sni HOSTNAME     Custom domain SNI with automatic ACME TLS
+#   --swiish-oidc-issuer URL  OIDC issuer URL to protect the public portal
+#   --swiish-oidc-client-id   OIDC client ID for the public portal
+#   --no-raspotify            Skip automatic Raspotify (Spotify Connect speaker) installation
+#   --lan-discovery           Keep Spotify Connect speaker visible to other accounts on your Wi-Fi
+#   --version vX.Y.Z          Install a specific release tag instead of latest
+#   --uninstall               Stop, disable, and remove the service & binary
 
 REPO="${RAKDAN_REPO:-avivklas/rakdan-automati}"
 VERSION="${RAKDAN_VERSION:-latest}"
 DEMO_MODE="${RAKDAN_DEMO:-false}"
 TLS_MODE="${RAKDAN_TLS:-false}"
+SWIISH_MODE="${RAKDAN_SWIISH:-false}"
+SWIISH_GATEWAY_VAL="${SWIISH_GATEWAY:-swii.sh:5858}"
+SWIISH_NETWORK_VAL="${SWIISH_NETWORK_ID:-}"
+SWIISH_TOKEN_VAL="${SWIISH_AUTH_TOKEN:-}"
+SWIISH_NAME_VAL="${SWIISH_PORTAL_NAME:-}"
+SWIISH_SNI_VAL="${SWIISH_PORTAL_SNI:-}"
+SWIISH_TLS_VAL="${SWIISH_PORTAL_TLS_ENABLED:-false}"
+SWIISH_OIDC_ISSUER_VAL="${SWIISH_OIDC_ISSUER:-}"
+SWIISH_OIDC_CLIENT_VAL="${SWIISH_OIDC_CLIENT_ID:-}"
 INSTALL_RASPOTIFY="${RAKDAN_INSTALL_RASPOTIFY:-true}"
 LIBRESPOT_DISCOVERY="${RAKDAN_LIBRESPOT_DISCOVERY:-false}"
 LIBRESPOT_DISCOVERY_SET="false"
@@ -48,6 +65,53 @@ while [[ $# -gt 0 ]]; do
       TLS_MODE="true"
       shift
       ;;
+    --swiish)
+      SWIISH_MODE="true"
+      shift
+      ;;
+    --swiish-name)
+      [[ $# -ge 2 ]] || err "--swiish-name requires a portal name"
+      SWIISH_MODE="true"
+      SWIISH_NAME_VAL="$2"
+      shift 2
+      ;;
+    --swiish-network)
+      [[ $# -ge 2 ]] || err "--swiish-network requires a network ID"
+      SWIISH_MODE="true"
+      SWIISH_NETWORK_VAL="$2"
+      shift 2
+      ;;
+    --swiish-token)
+      [[ $# -ge 2 ]] || err "--swiish-token requires a token"
+      SWIISH_MODE="true"
+      SWIISH_TOKEN_VAL="$2"
+      shift 2
+      ;;
+    --swiish-gateway)
+      [[ $# -ge 2 ]] || err "--swiish-gateway requires host:port"
+      SWIISH_MODE="true"
+      SWIISH_GATEWAY_VAL="$2"
+      shift 2
+      ;;
+    --swiish-sni)
+      [[ $# -ge 2 ]] || err "--swiish-sni requires a hostname"
+      SWIISH_MODE="true"
+      SWIISH_SNI_VAL="$2"
+      SWIISH_TLS_VAL="true"
+      shift 2
+      ;;
+    --swiish-oidc-issuer)
+      [[ $# -ge 2 ]] || err "--swiish-oidc-issuer requires a URL"
+      SWIISH_MODE="true"
+      SWIISH_OIDC_ISSUER_VAL="$2"
+      shift 2
+      ;;
+    --swiish-oidc-client-id)
+      [[ $# -ge 2 ]] || err "--swiish-oidc-client-id requires a client ID"
+      SWIISH_MODE="true"
+      SWIISH_OIDC_CLIENT_VAL="$2"
+      shift 2
+      ;;
     --no-raspotify)
       INSTALL_RASPOTIFY="false"
       shift
@@ -72,7 +136,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -219,6 +283,45 @@ RAKDAN_TLS_KEY=${DATA_DIR}/tls.key
 # RAKDAN_LIBRESPOT_PIPE=/run/rakdan-automati/librespot.pcm
 # RAKDAN_SYNTH_FALLBACK=false
 EOF
+  if [[ "${SWIISH_MODE}" == "true" ]]; then
+    cat >> "${ENV_FILE}" <<EOF
+
+# Public HTTPS Ingress via swii.sh (runs alongside LAN HTTP/HTTPS server)
+RAKDAN_SWIISH=true
+SWIISH_GATEWAY=${SWIISH_GATEWAY_VAL}
+SWIISH_NETWORK_ID=${SWIISH_NETWORK_VAL}
+SWIISH_AUTH_TOKEN=${SWIISH_TOKEN_VAL}
+SWIISH_PORTAL_NAME=${SWIISH_NAME_VAL}
+EOF
+    if [[ -n "${SWIISH_SNI_VAL}" || "${SWIISH_TLS_VAL}" == "true" ]]; then
+      cat >> "${ENV_FILE}" <<EOF
+SWIISH_PORTAL_TLS_ENABLED=${SWIISH_TLS_VAL}
+SWIISH_PORTAL_SNI=${SWIISH_SNI_VAL}
+EOF
+    fi
+    if [[ -n "${SWIISH_OIDC_ISSUER_VAL}" ]]; then
+      cat >> "${ENV_FILE}" <<EOF
+SWIISH_OIDC_ISSUER=${SWIISH_OIDC_ISSUER_VAL}
+SWIISH_OIDC_CLIENT_ID=${SWIISH_OIDC_CLIENT_VAL}
+EOF
+    fi
+  else
+    cat >> "${ENV_FILE}" <<'EOF'
+
+# Optional: Expose Web Remote publicly over HTTPS via swii.sh (https://swii.sh)
+# RAKDAN_SWIISH=true
+# SWIISH_GATEWAY=swii.sh:5858
+# SWIISH_NETWORK_ID=my-network
+# SWIISH_AUTH_TOKEN=swt1....
+# SWIISH_PORTAL_NAME=rakdan
+# Optional custom domain + ACME TLS:
+# SWIISH_PORTAL_TLS_ENABLED=true
+# SWIISH_PORTAL_SNI=dj.example.com
+# Optional OIDC / Auth Pole login at the swii.sh gateway:
+# SWIISH_OIDC_ISSUER=https://authpole.swii.sh/organizations/my-org
+# SWIISH_OIDC_CLIENT_ID=rakdan
+EOF
+  fi
   chmod 0640 "${ENV_FILE}"
   chown root:"${SERVICE_USER}" "${ENV_FILE}" || true
 else
@@ -450,6 +553,19 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
   log "Successfully installed ${INSTALLED_VER}!"
   echo ""
   echo "  Web Remote UI  : ${URL_SCHEME}://${PI_IP}:${URL_PORT}"
+  SWIISH_ACTIVE="$(grep -E '^RAKDAN_SWIISH=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr '[:upper:]' '[:lower:]' || echo "false")"
+  if [[ "${SWIISH_ACTIVE}" == "true" || "${SWIISH_ACTIVE}" == "1" ]]; then
+    EFF_SNI="$(grep -E '^SWIISH_PORTAL_SNI=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    EFF_NAME="$(grep -E '^SWIISH_PORTAL_NAME=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    EFF_GW="$(grep -E '^SWIISH_GATEWAY=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || echo "swii.sh:5858")"
+    EFF_GW_HOST="${EFF_GW%%:*}"
+    [[ -n "${EFF_GW_HOST}" ]] || EFF_GW_HOST="swii.sh"
+    if [[ -n "${EFF_SNI}" ]]; then
+      echo "  Public URL     : https://${EFF_SNI} (via swii.sh)"
+    elif [[ -n "${EFF_NAME}" ]]; then
+      echo "  Public URL     : https://${EFF_NAME}.${EFF_GW_HOST} (via swii.sh)"
+    fi
+  fi
   echo "  Config File    : ${ENV_FILE}"
   if [[ "${RASPOTIFY_STATUS}" == "pipe_active" ]]; then
     echo "  Spotify DSP    : ACTIVE (rakdan-librespot -> ${LIBRESPOT_PIPE_PATH} -> FFT Analyzer + Beatmatched Mixer)"
