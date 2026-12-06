@@ -391,3 +391,49 @@ func TestServerQueueNextChangesNonPlayingDeck(t *testing.T) {
 		t.Fatalf("expected Deck B to remain cued (not playing), got playing=true")
 	}
 }
+
+func TestSpotifyRefreshEndpoint(t *testing.T) {
+	sink := audio.NewClockedNullSink(audio.DefaultSampleRate, audio.DefaultChannels, true)
+	mixer := audio.NewAudioMixer(audio.DefaultSampleRate, sink)
+	worker := audio.NewAnalysisWorker(audio.NewSynthDemoSource(), audio.NewAnalyzer())
+	sp := spotifyclient.NewManager("")
+	ctrl := dj.NewController(audio.NewMixerAdapter(context.Background(), mixer), audio.NewAnalysisAdapter(worker), sp)
+	srv := New(ctrl, sp, audio.NewMonitorHub())
+
+	// GET is rejected with 405 Method Not Allowed.
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/auth/spotify/refresh", nil))
+	if getRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/auth/spotify/refresh, got %d", getRec.Code)
+	}
+
+	// POST when unauthenticated returns 401 JSON error + auth status.
+	postRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/api/auth/spotify/refresh", nil))
+	if postRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when unauthenticated, got %d body=%s", postRec.Code, postRec.Body.String())
+	}
+	var errPayload map[string]any
+	if err := json.NewDecoder(postRec.Body).Decode(&errPayload); err != nil {
+		t.Fatalf("decode refresh error response: %v", err)
+	}
+	if errPayload["error"] == "" || errPayload["auth"] == nil {
+		t.Fatalf("expected error and auth in refresh failure payload, got %+v", errPayload)
+	}
+
+	// POST /api/auth/spotify with mode=refresh when authenticated without refresh token also returns 401 and flags token_expired.
+	if err := sp.InjectToken(context.Background(), "access-only-tok", "", 3600); err != nil {
+		t.Fatalf("InjectToken failed: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/spotify", strings.NewReader(`{"mode":"refresh"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when no refresh token stored, got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if !sp.Status().TokenExpired {
+		t.Fatalf("expected Status().TokenExpired=true after refresh without refresh_token")
+	}
+}
+

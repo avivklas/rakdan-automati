@@ -54,6 +54,7 @@ func main() {
 	defer stop()
 
 	spotifyMgr := spotifyclient.NewManager(*tokenFile)
+	go spotifyMgr.RunAutoRefresh(ctx)
 
 	// 1. Configure PCM TrackSource pipeline (Local -> Librespot Pipe/Loopback Spotify Decoder -> Synth Fallback).
 	source := &audio.CompositeSource{

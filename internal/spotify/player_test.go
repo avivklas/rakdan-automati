@@ -148,3 +148,53 @@ func TestSpotifyConnectPlayerEndpoints(t *testing.T) {
 		t.Errorf("TransferPlayback failed: body=%+v err=%v", gotTransferBody, err)
 	}
 }
+
+func TestSpotifyConnectPlayer401RefreshRetry(t *testing.T) {
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "renewed-connect-token",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"refresh_token": "kept-refresh-token",
+			})
+		case "/v1/me/player/devices":
+			if r.Header.Get("Authorization") != "Bearer renewed-connect-token" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"status": 401, "message": "The access token expired"},
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"devices": []map[string]any{
+					{"id": "pi-speaker", "name": "Rakdan Automati", "type": "Speaker"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSrv.Close()
+
+	mgr := NewManager("")
+	mgr.tokenURL = mockSrv.URL + "/api/token"
+	mgr.apiBaseURL = mockSrv.URL + "/v1"
+
+	if err := mgr.InjectTokenWithClient(context.Background(), "stale-connect-token", "kept-refresh-token", "client-123", "", 3600); err != nil {
+		t.Fatalf("InjectTokenWithClient failed: %v", err)
+	}
+
+	devs, err := mgr.ListDevices(context.Background())
+	if err != nil {
+		t.Fatalf("ListDevices expected 401 refresh recovery, got %v", err)
+	}
+	if len(devs) != 1 || devs[0].Name != "Rakdan Automati" {
+		t.Fatalf("unexpected devices after refresh retry: %+v", devs)
+	}
+}
+

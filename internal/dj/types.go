@@ -214,13 +214,16 @@ type PlaylistSummary struct {
 
 // AuthStatus summarizes the runtime Spotify credential state without leaking secrets.
 type AuthStatus struct {
-	Authenticated  bool   `json:"authenticated"`
-	CanListLibrary bool   `json:"can_list_library"`
-	Method         string `json:"method,omitempty"` // "client_credentials", "oauth_pkce", "token", or ""
-	UserDisplay    string `json:"user_display,omitempty"`
-	ClientID       string `json:"client_id,omitempty"` // Public OAuth Client ID (never contains secret)
-	HasClientCred  bool   `json:"has_client_credentials"`
-	TokenExpiry    string `json:"token_expiry,omitempty"`
+	Authenticated   bool   `json:"authenticated"`
+	CanListLibrary  bool   `json:"can_list_library"`
+	Method          string `json:"method,omitempty"` // "client_credentials", "oauth_pkce", "token", or ""
+	UserDisplay     string `json:"user_display,omitempty"`
+	ClientID        string `json:"client_id,omitempty"` // Public OAuth Client ID (never contains secret)
+	HasClientCred   bool   `json:"has_client_credentials"`
+	HasRefreshToken bool   `json:"has_refresh_token"`
+	TokenExpired    bool   `json:"token_expired,omitempty"`
+	TokenExpiry     string `json:"token_expiry,omitempty"`
+	AuthError       string `json:"auth_error,omitempty"`
 }
 
 // PlaybackBackend identifies whether audio is playing via the local dual-deck DSP mixer

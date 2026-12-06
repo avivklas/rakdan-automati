@@ -321,6 +321,10 @@ body {
   background: var(--signal-amber);
 }
 
+.btn-dot.err {
+  background: var(--signal-red);
+}
+
 /* Auth Setup Panel */
 .panel-header {
   display: flex;
@@ -361,8 +365,14 @@ body {
   border-color: rgba(232, 155, 60, 0.32);
 }
 
+.auth-connected.is-expired {
+  background: rgba(220, 92, 87, 0.12);
+  border-color: rgba(220, 92, 87, 0.42);
+}
+
 .auth-connected-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }

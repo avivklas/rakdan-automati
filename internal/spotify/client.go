@@ -69,7 +69,132 @@ type Manager struct {
 	token        *oauth2.Token
 	httpClient   *http.Client
 	apiBaseURL   string
+	tokenURL     string
 	client       *spotify.Client
+	tokenExpired bool
+	authError    string
+}
+
+type persistingTokenSource struct {
+	mgr  *Manager
+	base oauth2.TokenSource
+}
+
+func (p *persistingTokenSource) Token() (*oauth2.Token, error) {
+	tok, err := p.base.Token()
+	if err != nil {
+		p.mgr.markAuthError(err.Error(), true)
+		return nil, err
+	}
+	p.mgr.recordRefreshedToken(tok)
+	return tok, nil
+}
+
+func (m *Manager) effectiveTokenURLLocked() string {
+	if m.tokenURL == "" {
+		return spotifyauth.TokenURL
+	}
+	return m.tokenURL
+}
+
+func (m *Manager) effectiveTokenURL() string {
+	m.mu.RLock()
+	u := m.effectiveTokenURLLocked()
+	m.mu.RUnlock()
+	return u
+}
+
+func (m *Manager) buildOAuthConfigLocked(clientID, clientSecret, redirectURL string) *oauth2.Config {
+	return m.buildOAuthConfigWithTokenURL(clientID, clientSecret, redirectURL, m.effectiveTokenURLLocked())
+}
+
+func (m *Manager) buildOAuthConfig(clientID, clientSecret, redirectURL string) *oauth2.Config {
+	return m.buildOAuthConfigWithTokenURL(clientID, clientSecret, redirectURL, m.effectiveTokenURL())
+}
+
+func (m *Manager) buildOAuthConfigWithTokenURL(clientID, clientSecret, redirectURL, tokenURL string) *oauth2.Config {
+	if redirectURL == "" {
+		redirectURL = DefaultHTTPSCallbackURL
+	}
+	endpoint := oauth2.Endpoint{
+		AuthURL:  spotifyauth.AuthURL,
+		TokenURL: tokenURL,
+	}
+	if clientSecret == "" {
+		// Public PKCE clients authenticate in the form body instead of empty Basic Auth headers.
+		endpoint.AuthStyle = oauth2.AuthStyleInParams
+	}
+	return &oauth2.Config{
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		RedirectURL:  redirectURL,
+		Scopes:       defaultScopes,
+		Endpoint:     endpoint,
+	}
+}
+
+func (m *Manager) newSpotifyClient(httpClient *http.Client) *spotify.Client {
+	opts := []spotify.ClientOption{spotify.WithRetry(true)}
+	if base := m.baseURL(); base != "" && base != "https://api.spotify.com/v1" {
+		opts = append(opts, spotify.WithBaseURL(base+"/"))
+	}
+	return spotify.New(httpClient, opts...)
+}
+
+func (m *Manager) newOAuthHTTPClient(cfg *oauth2.Config, tok *oauth2.Token) *http.Client {
+	src := &persistingTokenSource{
+		mgr:  m,
+		base: cfg.TokenSource(context.Background(), tok),
+	}
+	return oauth2.NewClient(context.Background(), src)
+}
+
+func (m *Manager) recordRefreshedToken(tok *oauth2.Token) {
+	if tok == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	changed := m.token == nil ||
+		m.token.AccessToken != tok.AccessToken ||
+		(tok.RefreshToken != "" && m.token.RefreshToken != tok.RefreshToken) ||
+		!m.token.Expiry.Equal(tok.Expiry)
+
+	m.tokenExpired = false
+	m.authError = ""
+	if changed {
+		cp := *tok
+		if cp.RefreshToken == "" && m.token != nil && m.token.RefreshToken != "" {
+			cp.RefreshToken = m.token.RefreshToken
+		}
+		m.token = &cp
+		_ = m.persistLocked()
+	}
+}
+
+func (m *Manager) markAuthError(msg string, expired bool) {
+	m.mu.Lock()
+	if expired {
+		m.tokenExpired = true
+	}
+	if msg != "" {
+		m.authError = msg
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) clearAuthError() {
+	m.mu.RLock()
+	hasErr := m.tokenExpired || m.authError != ""
+	m.mu.RUnlock()
+	if !hasErr {
+		return
+	}
+	m.mu.Lock()
+	m.tokenExpired = false
+	m.authError = ""
+	m.mu.Unlock()
 }
 
 // NewManager creates a runtime Spotify credential manager. If tokenFile exists on disk,
@@ -92,13 +217,24 @@ func (m *Manager) Status() dj.AuthStatus {
 
 	authOK := m.client != nil && (m.method == "client_credentials" || (m.token != nil && m.token.AccessToken != ""))
 	canList := authOK && m.method != "client_credentials"
+	hasRefresh := m.token != nil && strings.TrimSpace(m.token.RefreshToken) != ""
+	expired := m.tokenExpired
+	if !expired && authOK && m.token != nil && !m.token.Expiry.IsZero() && time.Now().After(m.token.Expiry) {
+		if m.method != "client_credentials" && (!hasRefresh || m.clientID == "") {
+			expired = true
+		}
+	}
+
 	st := dj.AuthStatus{
-		Authenticated:  authOK,
-		CanListLibrary: canList,
-		Method:         m.method,
-		UserDisplay:    m.userDisplay,
-		ClientID:       m.clientID,
-		HasClientCred:  m.clientID != "" && m.clientSecret != "",
+		Authenticated:   authOK,
+		CanListLibrary:  canList,
+		Method:          m.method,
+		UserDisplay:     m.userDisplay,
+		ClientID:        m.clientID,
+		HasClientCred:   m.clientID != "" && m.clientSecret != "",
+		HasRefreshToken: hasRefresh,
+		TokenExpired:    expired,
+		AuthError:       m.authError,
 	}
 	if m.token != nil && !m.token.Expiry.IsZero() {
 		st.TokenExpiry = m.token.Expiry.Format(time.RFC3339)
@@ -119,7 +255,7 @@ func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, c
 	cfg := &clientcredentials.Config{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
-		TokenURL:     spotifyauth.TokenURL,
+		TokenURL:     m.effectiveTokenURL(),
 	}
 
 	tok, err := cfg.Token(ctx)
@@ -127,7 +263,8 @@ func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, c
 		return fmt.Errorf("spotify client credentials auth failed: %w", err)
 	}
 
-	httpClient := cfg.Client(context.Background())
+	src := &persistingTokenSource{mgr: m, base: cfg.TokenSource(context.Background())}
+	httpClient := oauth2.NewClient(context.Background(), src)
 	client := spotify.New(httpClient, spotify.WithRetry(true))
 
 	m.mu.Lock()
@@ -140,6 +277,8 @@ func (m *Manager) AuthenticateClientCredentials(ctx context.Context, clientID, c
 	m.userDisplay = "App Key (Public Only)"
 	m.oauthState = ""
 	m.pkceVerifier = ""
+	m.tokenExpired = false
+	m.authError = ""
 	_ = m.persistLocked()
 	m.mu.Unlock()
 	return nil
@@ -189,16 +328,7 @@ func (m *Manager) StartOAuthFlowWithReturn(clientID, clientSecret, redirectURL, 
 	}
 	verifier := oauth2.GenerateVerifier()
 
-	oauthCfg := &oauth2.Config{
-		ClientID:     clientID,
-		ClientSecret: clientSecret,
-		RedirectURL:  redirectURL,
-		Scopes:       defaultScopes,
-		Endpoint: oauth2.Endpoint{
-			AuthURL:  spotifyauth.AuthURL,
-			TokenURL: spotifyauth.TokenURL,
-		},
-	}
+	oauthCfg := m.buildOAuthConfig(clientID, clientSecret, redirectURL)
 
 	opts := []spotifyauth.AuthenticatorOption{
 		spotifyauth.WithClientID(clientID),
@@ -318,7 +448,7 @@ func (m *Manager) exchangeAuthorizationCode(ctx context.Context, code, state str
 		return fmt.Errorf("spotify oauth token exchange: %w", err)
 	}
 
-	httpClient := oauthCfg.Client(context.Background(), tok)
+	httpClient := m.newOAuthHTTPClient(oauthCfg, tok)
 	client := spotify.New(httpClient, spotify.WithRetry(true))
 
 	display := "Spotify Account"
@@ -338,6 +468,8 @@ func (m *Manager) exchangeAuthorizationCode(ctx context.Context, code, state str
 	m.userDisplay = display
 	m.oauthState = ""
 	m.pkceVerifier = ""
+	m.tokenExpired = false
+	m.authError = ""
 	_ = m.persistLocked()
 	m.mu.Unlock()
 	return nil
@@ -345,10 +477,45 @@ func (m *Manager) exchangeAuthorizationCode(ctx context.Context, code, state str
 
 // InjectToken directly configures an OAuth access token (and optional refresh token) at runtime.
 func (m *Manager) InjectToken(ctx context.Context, accessToken, refreshToken string, expiresInSec int) error {
+	return m.InjectTokenWithClient(ctx, accessToken, refreshToken, "", "", expiresInSec)
+}
+
+// InjectTokenWithClient configures an OAuth access token (and optional refresh token + client ID/secret)
+// at runtime so injected tokens with a refresh token can automatically refresh on expiry.
+func (m *Manager) InjectTokenWithClient(ctx context.Context, accessToken, refreshToken, clientID, clientSecret string, expiresInSec int) error {
 	accessToken = strings.TrimSpace(accessToken)
 	refreshToken = strings.TrimSpace(refreshToken)
-	if accessToken == "" {
+	clientID = strings.TrimSpace(clientID)
+	clientSecret = strings.TrimSpace(clientSecret)
+	if accessToken == "" && refreshToken == "" {
 		return errors.New("access_token is required")
+	}
+
+	m.mu.Lock()
+	if clientID != "" {
+		m.clientID = clientID
+	}
+	if clientSecret != "" {
+		m.clientSecret = clientSecret
+	}
+	effClientID := m.clientID
+	effClientSecret := m.clientSecret
+	effRedirect := m.redirectURL
+	if m.oauthCfg == nil && effClientID != "" {
+		m.oauthCfg = m.buildOAuthConfigLocked(effClientID, effClientSecret, effRedirect)
+	}
+	oauthCfg := m.oauthCfg
+	m.mu.Unlock()
+
+	if accessToken == "" {
+		if refreshToken == "" || oauthCfg == nil {
+			return errors.New("access_token is required (or provide refresh_token together with client_id)")
+		}
+		m.mu.Lock()
+		m.token = &oauth2.Token{RefreshToken: refreshToken, TokenType: "Bearer"}
+		m.method = "token"
+		m.mu.Unlock()
+		return m.RefreshToken(ctx)
 	}
 
 	tok := &oauth2.Token{
@@ -358,17 +525,19 @@ func (m *Manager) InjectToken(ctx context.Context, accessToken, refreshToken str
 	}
 	if expiresInSec > 0 {
 		tok.Expiry = time.Now().Add(time.Duration(expiresInSec) * time.Second)
+	} else if refreshToken != "" {
+		// Default to 55 minutes when unknown so golang.org/x/oauth2 will auto-refresh
+		// instead of treating zero Expiry as never-expiring.
+		tok.Expiry = time.Now().Add(55 * time.Minute)
 	}
 
-	m.mu.Lock()
 	var httpClient *http.Client
-	if m.oauthCfg != nil && refreshToken != "" {
-		httpClient = m.oauthCfg.Client(context.Background(), tok)
+	if oauthCfg != nil && refreshToken != "" {
+		httpClient = m.newOAuthHTTPClient(oauthCfg, tok)
 	} else {
 		httpClient = oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(tok))
 	}
-	client := spotify.New(httpClient, spotify.WithRetry(true))
-	m.mu.Unlock()
+	client := m.newSpotifyClient(httpClient)
 
 	display := "Direct Token"
 	if user, err := client.CurrentUser(ctx); err == nil && user != nil {
@@ -385,9 +554,177 @@ func (m *Manager) InjectToken(ctx context.Context, accessToken, refreshToken str
 	m.client = client
 	m.method = "token"
 	m.userDisplay = display
+	m.tokenExpired = false
+	m.authError = ""
 	_ = m.persistLocked()
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *Manager) canRefresh() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.method == "client_credentials" {
+		return m.clientID != "" && m.clientSecret != ""
+	}
+	return m.token != nil && strings.TrimSpace(m.token.RefreshToken) != "" && m.clientID != ""
+}
+
+// NeedsRefresh reports whether the active Spotify token is expired (or within 60s of expiry)
+// and has stored credentials capable of refreshing it.
+func (m *Manager) NeedsRefresh() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.token == nil {
+		return false
+	}
+	if !m.tokenExpired && (m.token.Expiry.IsZero() || time.Now().Before(m.token.Expiry.Add(-60*time.Second))) {
+		return false
+	}
+	if m.method == "client_credentials" {
+		return m.clientID != "" && m.clientSecret != ""
+	}
+	return strings.TrimSpace(m.token.RefreshToken) != "" && m.clientID != ""
+}
+
+// RefreshToken forces a refresh of the current Spotify access token using the stored
+// refresh token (or client credentials), persisting the updated token to disk.
+func (m *Manager) RefreshToken(ctx context.Context) error {
+	m.mu.RLock()
+	method := m.method
+	clientID := m.clientID
+	clientSecret := m.clientSecret
+	redirectURL := m.redirectURL
+	oauthCfg := m.oauthCfg
+	tok := m.token
+	userDisplay := m.userDisplay
+	tokenURL := m.effectiveTokenURLLocked()
+	m.mu.RUnlock()
+
+	if method == "" && tok == nil {
+		return errors.New("spotify is not authenticated; connect an account first")
+	}
+
+	if method == "client_credentials" {
+		if clientID == "" || clientSecret == "" {
+			err := errors.New("client_id and client_secret are required to refresh client credentials")
+			m.markAuthError(err.Error(), true)
+			return err
+		}
+		cfg := &clientcredentials.Config{
+			ClientID:     clientID,
+			ClientSecret: clientSecret,
+			TokenURL:     tokenURL,
+		}
+		newTok, err := cfg.Token(ctx)
+		if err != nil {
+			m.markAuthError(err.Error(), true)
+			return fmt.Errorf("refresh spotify client credentials token: %w", err)
+		}
+		src := &persistingTokenSource{mgr: m, base: cfg.TokenSource(context.Background())}
+		httpClient := oauth2.NewClient(context.Background(), src)
+		client := m.newSpotifyClient(httpClient)
+
+		m.mu.Lock()
+		m.token = newTok
+		m.httpClient = httpClient
+		m.client = client
+		m.tokenExpired = false
+		m.authError = ""
+		_ = m.persistLocked()
+		m.mu.Unlock()
+		return nil
+	}
+
+	refreshTok := ""
+	if tok != nil {
+		refreshTok = strings.TrimSpace(tok.RefreshToken)
+	}
+	if refreshTok == "" {
+		err := errors.New("no refresh token stored; re-authorize with Full Account (OAuth PKCE) or inject a fresh token")
+		m.markAuthError(err.Error(), true)
+		return err
+	}
+
+	if oauthCfg == nil {
+		if clientID == "" {
+			err := errors.New("cannot refresh token without Spotify Client ID; re-authorize via Full Account (OAuth PKCE)")
+			m.markAuthError(err.Error(), true)
+			return err
+		}
+		oauthCfg = m.buildOAuthConfig(clientID, clientSecret, redirectURL)
+	}
+
+	// Pass an already-expired seed token so oauth2 executes a refresh_token grant immediately.
+	seed := &oauth2.Token{
+		RefreshToken: refreshTok,
+		Expiry:       time.Now().Add(-time.Minute),
+	}
+	newTok, err := oauthCfg.TokenSource(ctx, seed).Token()
+	if err != nil {
+		m.markAuthError(err.Error(), true)
+		return fmt.Errorf("refresh spotify token failed: %w", err)
+	}
+	if newTok.RefreshToken == "" {
+		newTok.RefreshToken = refreshTok
+	}
+
+	httpClient := m.newOAuthHTTPClient(oauthCfg, newTok)
+	client := m.newSpotifyClient(httpClient)
+
+	if userDisplay == "" || userDisplay == "Direct Token" {
+		if user, uerr := client.CurrentUser(ctx); uerr == nil && user != nil {
+			if user.DisplayName != "" {
+				userDisplay = user.DisplayName
+			} else if user.ID != "" {
+				userDisplay = user.ID
+			}
+		}
+		if userDisplay == "" {
+			userDisplay = "Spotify Account"
+		}
+	}
+
+	m.mu.Lock()
+	m.oauthCfg = oauthCfg
+	m.token = newTok
+	m.httpClient = httpClient
+	m.client = client
+	if m.method == "" {
+		m.method = "oauth_pkce"
+	}
+	m.userDisplay = userDisplay
+	m.tokenExpired = false
+	m.authError = ""
+	_ = m.persistLocked()
+	m.mu.Unlock()
+	return nil
+}
+
+// RunAutoRefresh periodically checks token expiration and proactively refreshes
+// before expiry while ctx is active.
+func (m *Manager) RunAutoRefresh(ctx context.Context) {
+	if m.NeedsRefresh() {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = m.RefreshToken(rctx)
+		cancel()
+	}
+
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if m.NeedsRefresh() {
+				rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				_ = m.RefreshToken(rctx)
+				cancel()
+			}
+		}
+	}
 }
 
 // Clear removes stored Spotify tokens from memory (and persistence file if present).
@@ -401,6 +738,8 @@ func (m *Manager) Clear() error {
 	m.userDisplay = ""
 	m.oauthState = ""
 	m.pkceVerifier = ""
+	m.tokenExpired = false
+	m.authError = ""
 	if m.tokenFile != "" {
 		_ = os.Remove(m.tokenFile)
 	}
@@ -500,13 +839,38 @@ type apiErrorEnvelope struct {
 	} `json:"error"`
 }
 
+func (m *Manager) currentHTTPClient() *http.Client {
+	m.mu.RLock()
+	c := m.httpClient
+	m.mu.RUnlock()
+	return c
+}
+
+func isOAuthTokenError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var re *oauth2.RetrieveError
+	if errors.As(err, &re) {
+		return true
+	}
+	return strings.Contains(err.Error(), "oauth2:")
+}
+
 func (m *Manager) doSpotifyGET(ctx context.Context, httpClient *http.Client, endpoint string, out any) (int, error) {
+	return m.doSpotifyGETWithRetry(ctx, httpClient, endpoint, out, true)
+}
+
+func (m *Manager) doSpotifyGETWithRetry(ctx context.Context, httpClient *http.Client, endpoint string, out any, allowRefreshRetry bool) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, err
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if isOAuthTokenError(err) {
+			m.markAuthError(err.Error(), true)
+		}
 		return 0, err
 	}
 	defer resp.Body.Close()
@@ -515,6 +879,17 @@ func (m *Manager) doSpotifyGET(ctx context.Context, httpClient *http.Client, end
 	if err != nil {
 		return resp.StatusCode, err
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		if allowRefreshRetry && m.canRefresh() {
+			if rerr := m.RefreshToken(ctx); rerr == nil {
+				if nextClient := m.currentHTTPClient(); nextClient != nil {
+					return m.doSpotifyGETWithRetry(ctx, nextClient, endpoint, out, false)
+				}
+			}
+		} else {
+			m.markAuthError("Spotify access token expired (HTTP 401); refresh or re-authorize", true)
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var env apiErrorEnvelope
 		if json.Unmarshal(body, &env) == nil && env.Error.Message != "" {
@@ -522,6 +897,7 @@ func (m *Manager) doSpotifyGET(ctx context.Context, httpClient *http.Client, end
 		}
 		return resp.StatusCode, fmt.Errorf("spotify API HTTP %d", resp.StatusCode)
 	}
+	m.clearAuthError()
 	if err := json.Unmarshal(body, out); err != nil {
 		return resp.StatusCode, fmt.Errorf("decode spotify JSON: %w", err)
 	}
@@ -808,20 +1184,15 @@ func (m *Manager) loadFromDisk() error {
 	m.userDisplay = st.UserDisplay
 	m.token = st.Token
 
-	if m.clientID != "" && m.redirectURL != "" {
-		m.oauthCfg = &oauth2.Config{
-			ClientID:     m.clientID,
-			ClientSecret: m.clientSecret,
-			RedirectURL:  m.redirectURL,
-			Scopes:       defaultScopes,
-			Endpoint: oauth2.Endpoint{
-				AuthURL:  spotifyauth.AuthURL,
-				TokenURL: spotifyauth.TokenURL,
-			},
+	if m.clientID != "" {
+		redir := m.redirectURL
+		if redir == "" {
+			redir = DefaultHTTPSCallbackURL
 		}
+		m.oauthCfg = m.buildOAuthConfig(m.clientID, m.clientSecret, redir)
 		opts := []spotifyauth.AuthenticatorOption{
 			spotifyauth.WithClientID(m.clientID),
-			spotifyauth.WithRedirectURL(m.redirectURL),
+			spotifyauth.WithRedirectURL(redir),
 			spotifyauth.WithScopes(defaultScopes...),
 		}
 		if m.clientSecret != "" {
@@ -834,9 +1205,10 @@ func (m *Manager) loadFromDisk() error {
 		cfg := &clientcredentials.Config{
 			ClientID:     m.clientID,
 			ClientSecret: m.clientSecret,
-			TokenURL:     spotifyauth.TokenURL,
+			TokenURL:     m.effectiveTokenURL(),
 		}
-		httpClient := cfg.Client(context.Background())
+		src := &persistingTokenSource{mgr: m, base: cfg.TokenSource(context.Background())}
+		httpClient := oauth2.NewClient(context.Background(), src)
 		m.httpClient = httpClient
 		m.client = spotify.New(httpClient, spotify.WithRetry(true))
 		return nil
@@ -845,7 +1217,10 @@ func (m *Manager) loadFromDisk() error {
 	if m.token != nil && m.token.AccessToken != "" {
 		var httpClient *http.Client
 		if m.oauthCfg != nil && m.token.RefreshToken != "" {
-			httpClient = m.oauthCfg.Client(context.Background(), m.token)
+			if m.token.Expiry.IsZero() {
+				m.token.Expiry = time.Now().Add(-time.Minute)
+			}
+			httpClient = m.newOAuthHTTPClient(m.oauthCfg, m.token)
 		} else {
 			httpClient = oauth2.NewClient(context.Background(), oauth2.StaticTokenSource(m.token))
 		}
