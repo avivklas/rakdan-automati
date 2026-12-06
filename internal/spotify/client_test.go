@@ -6,9 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	spotify "github.com/zmb3/spotify/v2"
 )
@@ -247,3 +249,121 @@ func TestFetchPlaylistFeb2026AndLegacy(t *testing.T) {
 		t.Errorf("unexpected parsed track[1]: %+v", tracks[1])
 	}
 }
+
+func TestRefreshTokenAndPersistence(t *testing.T) {
+	var failRefresh bool
+	var refreshCount int
+
+	mockOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.Form.Get("grant_type") != "refresh_token" {
+				http.Error(w, "unexpected grant_type", http.StatusBadRequest)
+				return
+			}
+			if failRefresh {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":             "invalid_grant",
+					"error_description": "Refresh token revoked",
+				})
+				return
+			}
+			refreshCount++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "fresh-access-token-" + string(rune('0'+refreshCount)),
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"refresh_token": "rotated-refresh-token",
+			})
+		case "/v1/me":
+			if r.Header.Get("Authorization") == "Bearer expired-access-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "dj-aviv", "display_name": "Aviv"})
+		case "/v1/me/playlists":
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer fresh-access-token-") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"status": 401, "message": "The access token expired"},
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total": 1,
+				"items": []map[string]any{
+					{"id": "pl1", "name": "Afterparty", "public": false},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockOAuth.Close()
+
+	tokenPath := filepath.Join(t.TempDir(), "spotify_token.json")
+	mgr := NewManager(tokenPath)
+	mgr.tokenURL = mockOAuth.URL + "/api/token"
+	mgr.apiBaseURL = mockOAuth.URL + "/v1"
+
+	// Inject a token with refresh_token + client_id, then force expiry and verify RefreshToken persists.
+	if err := mgr.InjectTokenWithClient(context.Background(), "expired-access-token", "initial-refresh-token", "test-client-id", "", 3600); err != nil {
+		t.Fatalf("InjectTokenWithClient failed: %v", err)
+	}
+
+	// Simulate an API 401 on expired token -> ListUserPlaylists should auto-refresh and retry once.
+	playlists, err := mgr.ListUserPlaylists(context.Background())
+	if err != nil {
+		t.Fatalf("ListUserPlaylists expected auto-refresh recovery, got %v", err)
+	}
+	if len(playlists) != 1 || playlists[0].Name != "Afterparty" {
+		t.Fatalf("unexpected playlists after 401 refresh: %+v", playlists)
+	}
+	if refreshCount != 1 {
+		t.Fatalf("expected 1 refresh call, got %d", refreshCount)
+	}
+
+	// Verify rotated refresh token & fresh access token were persisted to disk.
+	raw, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("read persisted token file: %v", err)
+	}
+	if !strings.Contains(string(raw), "fresh-access-token-1") || !strings.Contains(string(raw), "rotated-refresh-token") {
+		t.Fatalf("expected refreshed tokens persisted to disk, got: %s", string(raw))
+	}
+
+	// Explicit manual RefreshToken also works and updates expiry.
+	mgr.mu.Lock()
+	mgr.token.Expiry = time.Now().Add(-time.Minute)
+	mgr.mu.Unlock()
+	if !mgr.NeedsRefresh() {
+		t.Fatalf("expected NeedsRefresh=true when token is expired")
+	}
+	if err := mgr.RefreshToken(context.Background()); err != nil {
+		t.Fatalf("RefreshToken failed: %v", err)
+	}
+	if st := mgr.Status(); st.TokenExpired || !st.HasRefreshToken || st.AuthError != "" {
+		t.Fatalf("unexpected status after RefreshToken: %+v", st)
+	}
+
+	// When refresh token is rejected, Status reports TokenExpired + AuthError.
+	failRefresh = true
+	if err := mgr.RefreshToken(context.Background()); err == nil {
+		t.Fatalf("expected RefreshToken to fail when invalid_grant returned")
+	}
+	st := mgr.Status()
+	if !st.TokenExpired || st.AuthError == "" {
+		t.Fatalf("expected TokenExpired=true and AuthError set after failed refresh, got %+v", st)
+	}
+}
+

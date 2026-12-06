@@ -20,7 +20,8 @@ set -euo pipefail
 #   --swiish-oidc-issuer URL  OIDC issuer URL to protect the public portal
 #   --swiish-oidc-client-id   OIDC client ID for the public portal
 #   --no-raspotify            Skip automatic Raspotify (Spotify Connect speaker) installation
-#   --lan-discovery           Keep Spotify Connect speaker visible to other accounts on your Wi-Fi
+#   --lan-discovery           Keep Spotify Connect speaker visible on your Wi-Fi (default)
+#   --private-speaker         Hide speaker from LAN discovery after pairing (--disable-discovery)
 #   --version vX.Y.Z          Install a specific release tag instead of latest
 #   --uninstall               Stop, disable, and remove the service & binary
 
@@ -38,7 +39,7 @@ SWIISH_TLS_VAL="${SWIISH_PORTAL_TLS_ENABLED:-false}"
 SWIISH_OIDC_ISSUER_VAL="${SWIISH_OIDC_ISSUER:-}"
 SWIISH_OIDC_CLIENT_VAL="${SWIISH_OIDC_CLIENT_ID:-}"
 INSTALL_RASPOTIFY="${RAKDAN_INSTALL_RASPOTIFY:-true}"
-LIBRESPOT_DISCOVERY="${RAKDAN_LIBRESPOT_DISCOVERY:-false}"
+LIBRESPOT_DISCOVERY="${RAKDAN_LIBRESPOT_DISCOVERY:-true}"
 LIBRESPOT_DISCOVERY_SET="false"
 UNINSTALL="false"
 
@@ -121,6 +122,11 @@ while [[ $# -gt 0 ]]; do
       LIBRESPOT_DISCOVERY_SET="true"
       shift
       ;;
+    --private-speaker)
+      LIBRESPOT_DISCOVERY="false"
+      LIBRESPOT_DISCOVERY_SET="true"
+      shift
+      ;;
     --version)
       [[ $# -ge 2 ]] || err "--version requires an argument (e.g. v0.1.0)"
       VERSION="$2"
@@ -136,7 +142,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '4,26p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -354,6 +360,15 @@ if [[ "${INSTALL_RASPOTIFY}" == "true" ]]; then
 
     LIBRESPOT_BIN="$(command -v librespot || true)"
     if [[ -n "${LIBRESPOT_BIN}" ]]; then
+      # Ensure Avahi mDNS daemon is installed and running so Spotify Connect LAN discovery works reliably.
+      if systemctl list-unit-files avahi-daemon.service >/dev/null 2>&1; then
+        systemctl enable --now avahi-daemon >/dev/null 2>&1 || true
+      elif command -v apt-get >/dev/null 2>&1; then
+        log "Installing avahi-daemon for Spotify Connect LAN discovery..."
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq avahi-daemon >/dev/null 2>&1 || true
+        systemctl enable --now avahi-daemon >/dev/null 2>&1 || true
+      fi
+
       # Disable stock raspotify.service (which plays directly to ALSA bypassing our DJ mixer).
       if systemctl list-unit-files raspotify.service >/dev/null 2>&1; then
         systemctl disable --now raspotify >/dev/null 2>&1 || true
@@ -381,7 +396,7 @@ LIBRESPOT_BIN="${RAKDAN_LIBRESPOT_BIN:-$(command -v librespot)}"
 PIPE_PATH="${RAKDAN_LIBRESPOT_PIPE:-/run/rakdan-automati/librespot.pcm}"
 CACHE_DIR="${RAKDAN_LIBRESPOT_CACHE_DIR:-/var/lib/rakdan-automati/librespot-cache}"
 CREDS_FILE="${CACHE_DIR}/credentials.json"
-ALLOW_DISCOVERY="$(printf '%s' "${RAKDAN_LIBRESPOT_DISCOVERY:-false}" | tr '[:upper:]' '[:lower:]')"
+ALLOW_DISCOVERY="$(printf '%s' "${RAKDAN_LIBRESPOT_DISCOVERY:-true}" | tr '[:upper:]' '[:lower:]')"
 PAIR_SETTLE_SEC="${RAKDAN_LIBRESPOT_PAIR_SETTLE_SEC:-3}"
 PAIR_POLL_SEC="${RAKDAN_LIBRESPOT_PAIR_POLL_SEC:-2}"
 
@@ -402,7 +417,7 @@ BASE_ARGS=(
   --cache-size-limit 512M
 )
 
-if [[ "${ALLOW_DISCOVERY}" == "true" || "${ALLOW_DISCOVERY}" == "1" || "${ALLOW_DISCOVERY}" == "yes" ]]; then
+if [[ "${ALLOW_DISCOVERY}" != "false" && "${ALLOW_DISCOVERY}" != "0" && "${ALLOW_DISCOVERY}" != "no" ]]; then
   echo "[rakdan-librespot] LAN discovery enabled (RAKDAN_LIBRESPOT_DISCOVERY=${ALLOW_DISCOVERY})."
   exec "${LIBRESPOT_BIN}" "${BASE_ARGS[@]}"
 fi
@@ -492,16 +507,20 @@ RAKDAN_SYNTH_FALLBACK=false
 EOF
       fi
 
-      # Configure private speaker mode (disable LAN/mDNS discovery once paired) unless already configured.
+      # Keep LAN/mDNS Zeroconf discovery enabled by default so "Rakdan Automati" always appears in Spotify.
+      # Users can opt into --private-speaker (RAKDAN_LIBRESPOT_DISCOVERY=false) if desired.
       if ! grep -q '^RAKDAN_LIBRESPOT_DISCOVERY=' "${ENV_FILE}" 2>/dev/null; then
         cat >> "${ENV_FILE}" <<EOF
 
-# Hide "Rakdan Automati" speaker from other devices on your Wi-Fi once paired (disables LAN/mDNS discovery).
-# Set to true only if you want other Spotify accounts on your LAN to see/pair with the speaker.
+# Spotify Connect LAN/mDNS discovery (keep true so "Rakdan Automati" stays visible in the Spotify app).
+# Set to false only if you want --disable-discovery private mode after pairing.
 RAKDAN_LIBRESPOT_DISCOVERY=${LIBRESPOT_DISCOVERY}
 EOF
       elif [[ "${LIBRESPOT_DISCOVERY_SET}" == "true" ]]; then
         sed -i "s/^RAKDAN_LIBRESPOT_DISCOVERY=.*/RAKDAN_LIBRESPOT_DISCOVERY=${LIBRESPOT_DISCOVERY}/" "${ENV_FILE}"
+      elif grep -q '^# Hide "Rakdan Automati" speaker from other devices on your Wi-Fi once paired' "${ENV_FILE}" 2>/dev/null && grep -q '^RAKDAN_LIBRESPOT_DISCOVERY=false' "${ENV_FILE}" 2>/dev/null; then
+        log "Re-enabling Spotify Connect LAN discovery in ${ENV_FILE} so speaker appears in Spotify app..."
+        sed -i "s/^RAKDAN_LIBRESPOT_DISCOVERY=false/RAKDAN_LIBRESPOT_DISCOVERY=true/" "${ENV_FILE}"
       fi
       RASPOTIFY_STATUS="pipe_active"
     fi
@@ -569,13 +588,13 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
   echo "  Config File    : ${ENV_FILE}"
   if [[ "${RASPOTIFY_STATUS}" == "pipe_active" ]]; then
     echo "  Spotify DSP    : ACTIVE (rakdan-librespot -> ${LIBRESPOT_PIPE_PATH} -> FFT Analyzer + Beatmatched Mixer)"
-    EFFECTIVE_DISCOVERY="$(grep -E '^RAKDAN_LIBRESPOT_DISCOVERY=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr '[:upper:]' '[:lower:]' || echo "false")"
-    if [[ "${EFFECTIVE_DISCOVERY}" == "true" || "${EFFECTIVE_DISCOVERY}" == "1" || "${EFFECTIVE_DISCOVERY}" == "yes" ]]; then
-      echo "  Speaker Privacy: LAN DISCOVERY ENABLED (visible to other devices on Wi-Fi)"
+    EFFECTIVE_DISCOVERY="$(grep -E '^RAKDAN_LIBRESPOT_DISCOVERY=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr '[:upper:]' '[:lower:]' || echo "true")"
+    if [[ "${EFFECTIVE_DISCOVERY}" != "false" && "${EFFECTIVE_DISCOVERY}" != "0" && "${EFFECTIVE_DISCOVERY}" != "no" ]]; then
+      echo "  Speaker Status : LAN DISCOVERY ENABLED (visible as 'Rakdan Automati' in Spotify app)"
     elif [[ -s "${LIBRESPOT_CACHE_DIR}/credentials.json" ]]; then
-      echo "  Speaker Privacy: PRIVATE (--disable-discovery active; hidden from other Wi-Fi devices)"
+      echo "  Speaker Status : PRIVATE (--disable-discovery active; hidden from LAN discovery)"
     else
-      echo "  Speaker Privacy: PAIRING MODE (tap 'Rakdan Automati' in Spotify once; auto-hides from other Wi-Fi devices after)"
+      echo "  Speaker Status : PAIRING MODE (tap 'Rakdan Automati' in Spotify once; auto-hides after)"
     fi
   fi
   echo "  View Logs      : sudo journalctl -u ${SERVICE_NAME} -u ${LIBRESPOT_SERVICE} -f"

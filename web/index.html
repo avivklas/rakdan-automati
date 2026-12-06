@@ -64,6 +64,8 @@
           <span id="auth-user-detail" class="mono"></span>
         </div>
         <div class="auth-connected-actions">
+          <button id="btn-auth-refresh" class="btn btn-subtle" type="button">Refresh Token</button>
+          <button id="btn-auth-reauth" class="btn btn-primary hidden" type="button">Re-authorize</button>
           <button id="btn-auth-upgrade" class="btn btn-primary hidden" type="button">Upgrade to Full Account</button>
           <button id="btn-auth-logout" class="btn btn-danger-outline" type="button">Disconnect</button>
         </div>
@@ -129,14 +131,23 @@
 
       <!-- Tab 3: Direct Access / Refresh Token -->
       <form id="form-token" class="auth-form hidden">
+        <p class="tab-desc">Paste an existing Spotify OAuth Access Token and/or Refresh Token. Providing a Refresh Token + Client ID lets the engine refresh expired tokens automatically.</p>
         <div class="field-grid">
           <label class="field">
-            <span>OAuth Access Token</span>
-            <input id="input-access-token" type="password" autocomplete="off" placeholder="BQA..." required />
+            <span>OAuth Access Token (optional if Refresh Token + Client ID set)</span>
+            <input id="input-access-token" type="password" autocomplete="off" placeholder="BQA..." />
           </label>
           <label class="field">
             <span>Refresh Token (Optional)</span>
             <input id="input-refresh-token" type="password" autocomplete="off" placeholder="AQD..." />
+          </label>
+          <label class="field">
+            <span>Spotify Client ID (Optional, enables refresh)</span>
+            <input id="input-token-client-id" type="text" autocomplete="off" placeholder="e.g. 9f2c8d..." />
+          </label>
+          <label class="field">
+            <span>Expires In (seconds, optional)</span>
+            <input id="input-token-expires-in" type="number" min="1" step="1" autocomplete="off" placeholder="3600" />
           </label>
         </div>
         <div class="form-actions">

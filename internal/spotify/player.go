@@ -30,16 +30,22 @@ func (m *Manager) userHTTPClient() (*http.Client, string, error) {
 }
 
 func (m *Manager) doSpotifyJSON(ctx context.Context, method, endpoint string, payload any, out any) (int, error) {
+	return m.doSpotifyJSONWithRetry(ctx, method, endpoint, payload, out, true)
+}
+
+func (m *Manager) doSpotifyJSONWithRetry(ctx context.Context, method, endpoint string, payload any, out any, allowRefreshRetry bool) (int, error) {
 	httpClient, _, err := m.userHTTPClient()
 	if err != nil {
 		return 0, err
 	}
 
+	var raw []byte
 	var bodyReader io.Reader
 	if payload != nil {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return 0, err
+		var merr error
+		raw, merr = json.Marshal(payload)
+		if merr != nil {
+			return 0, merr
 		}
 		bodyReader = bytes.NewReader(raw)
 	}
@@ -54,6 +60,9 @@ func (m *Manager) doSpotifyJSON(ctx context.Context, method, endpoint string, pa
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if isOAuthTokenError(err) {
+			m.markAuthError(err.Error(), true)
+		}
 		return 0, err
 	}
 	defer resp.Body.Close()
@@ -61,6 +70,16 @@ func (m *Manager) doSpotifyJSON(ctx context.Context, method, endpoint string, pa
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return resp.StatusCode, err
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		if allowRefreshRetry && m.canRefresh() {
+			if rerr := m.RefreshToken(ctx); rerr == nil {
+				return m.doSpotifyJSONWithRetry(ctx, method, endpoint, payload, out, false)
+			}
+		} else {
+			m.markAuthError("Spotify access token expired (HTTP 401); refresh or re-authorize", true)
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -71,6 +90,7 @@ func (m *Manager) doSpotifyJSON(ctx context.Context, method, endpoint string, pa
 		return resp.StatusCode, fmt.Errorf("spotify API HTTP %d", resp.StatusCode)
 	}
 
+	m.clearAuthError()
 	if resp.StatusCode == http.StatusNoContent || len(bytes.TrimSpace(respBody)) == 0 || out == nil {
 		return resp.StatusCode, nil
 	}

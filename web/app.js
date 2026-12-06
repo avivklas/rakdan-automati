@@ -19,6 +19,7 @@
   let libraryFilter = "all"; // "all" | "private"
   let librarySearch = "";
   let lastAuthKey = "";
+  let authExpiredNotified = false;
   let lastRenderedLibraryURI = "";
   let volumeDragging = false;
   let volumeSendTimer = null;
@@ -462,36 +463,91 @@
     const auth = snap.auth || {};
     const isAppOnly = Boolean(auth.authenticated && auth.method === "client_credentials");
     const isFullUser = Boolean(auth.authenticated && !isAppOnly);
+    const expiryMs = auth.token_expiry ? Date.parse(auth.token_expiry) : 0;
+    const isExpired = Boolean(
+      auth.authenticated &&
+      (auth.token_expired || (!auth.has_refresh_token && auth.method !== "client_credentials" && expiryMs > 0 && expiryMs <= Date.now()))
+    );
 
     const authDot = $("auth-dot");
-    authDot.classList.toggle("on", isFullUser);
-    authDot.classList.toggle("warn", isAppOnly);
+    authDot.classList.toggle("err", isExpired);
+    authDot.classList.toggle("on", isFullUser && !isExpired);
+    authDot.classList.toggle("warn", isAppOnly && !isExpired);
 
     $("auth-btn-label").textContent = !auth.authenticated
       ? "Spotify Setup"
-      : isAppOnly
-        ? "Spotify: App Key (Public Only)"
-        : `Spotify: ${auth.user_display || "Connected"}`;
+      : isExpired
+        ? "Spotify: Token Expired"
+        : isAppOnly
+          ? "Spotify: App Key (Public Only)"
+          : `Spotify: ${auth.user_display || "Connected"}`;
 
     const connBar = $("auth-connected-bar");
     connBar.classList.toggle("hidden", !auth.authenticated);
-    connBar.classList.toggle("is-app-only", isAppOnly);
+    connBar.classList.toggle("is-expired", isExpired);
+    connBar.classList.toggle("is-app-only", isAppOnly && !isExpired);
     $("btn-auth-upgrade").classList.toggle("hidden", !isAppOnly);
 
-    if (auth.authenticated) {
-      $("auth-connected-title").textContent = isAppOnly
-        ? "Connected (App Key — Public Playlists Only)"
-        : "Connected to Spotify";
-      $("auth-user-detail").textContent = isAppOnly
-        ? "No Spotify user signed in · Upgrade to OAuth PKCE to browse private playlists"
-        : `${auth.user_display || "Authenticated"} · Full Library Access (${auth.method || "oauth"})`;
-    } else if (!authPanelAutoOpened && (!snap.queue || snap.queue.length === 0)) {
-      // Automatically surface Setup Panel on cold boot when unauthenticated & idle.
-      authPanelAutoOpened = true;
-      $("auth-panel").classList.remove("hidden");
+    const refreshBtn = $("btn-auth-refresh");
+    if (refreshBtn) {
+      const canRefresh = Boolean(auth.authenticated && (auth.has_refresh_token || auth.method === "client_credentials"));
+      refreshBtn.classList.toggle("hidden", !canRefresh);
+    }
+    const reauthBtn = $("btn-auth-reauth");
+    if (reauthBtn) {
+      const showReauth = Boolean(auth.authenticated && auth.client_id && (isExpired || (!auth.has_refresh_token && auth.method !== "client_credentials")));
+      reauthBtn.classList.toggle("hidden", !showReauth);
     }
 
-    // Auto-fill OAuth PKCE Client ID from already-configured Client ID for 1-click upgrade.
+    if (auth.authenticated) {
+      let expiryHint = "";
+      if (isExpired) {
+        expiryHint = auth.auth_error ? `TOKEN EXPIRED (${auth.auth_error})` : "TOKEN EXPIRED";
+      } else if (expiryMs > 0) {
+        const remSec = Math.round((expiryMs - Date.now()) / 1000);
+        if (remSec > 60) {
+          expiryHint = `expires in ${Math.round(remSec / 60)}m`;
+        } else if (remSec > 0) {
+          expiryHint = `expires in ${remSec}s`;
+        } else if (auth.has_refresh_token || auth.method === "client_credentials") {
+          expiryHint = "auto-refresh ready";
+        }
+      }
+
+      if (isExpired) {
+        $("auth-connected-title").textContent = "Spotify Token Expired";
+        $("auth-user-detail").textContent = `${auth.user_display || "Authenticated"} · ${expiryHint}${auth.has_refresh_token ? " · Click Refresh Token" : " · Click Re-authorize or Inject Token"}`;
+      } else if (isAppOnly) {
+        $("auth-connected-title").textContent = "Connected (App Key — Public Playlists Only)";
+        $("auth-user-detail").textContent = `No Spotify user signed in${expiryHint ? ` · ${expiryHint}` : ""} · Upgrade to OAuth PKCE to browse private playlists`;
+      } else {
+        $("auth-connected-title").textContent = "Connected to Spotify";
+        $("auth-user-detail").textContent = `${auth.user_display || "Authenticated"} · Full Library Access (${auth.method || "oauth"})${expiryHint ? ` · ${expiryHint}` : ""}`;
+      }
+
+      if (isExpired && !authExpiredNotified) {
+        authExpiredNotified = true;
+        $("auth-panel").classList.remove("hidden");
+        setFeedback(
+          $("auth-feedback"),
+          auth.has_refresh_token
+            ? "Spotify access token expired. Click 'Refresh Token' above to renew it."
+            : "Spotify access token expired. Click 'Re-authorize' or paste a fresh token below.",
+          "error"
+        );
+      } else if (!isExpired && authExpiredNotified) {
+        authExpiredNotified = false;
+      }
+    } else {
+      authExpiredNotified = false;
+      if (!authPanelAutoOpened && (!snap.queue || snap.queue.length === 0)) {
+        // Automatically surface Setup Panel on cold boot when unauthenticated & idle.
+        authPanelAutoOpened = true;
+        $("auth-panel").classList.remove("hidden");
+      }
+    }
+
+    // Auto-fill OAuth PKCE & Token Client ID from already-configured Client ID for 1-click upgrade/refresh.
     if (auth.client_id) {
       const oauthClientInput = $("input-client-id");
       if (oauthClientInput && !oauthClientInput.value) {
@@ -501,17 +557,21 @@
       if (ccClientInput && !ccClientInput.value) {
         ccClientInput.value = auth.client_id;
       }
+      const tokenClientInput = $("input-token-client-id");
+      if (tokenClientInput && !tokenClientInput.value) {
+        tokenClientInput.value = auth.client_id;
+      }
     }
 
-    const authKey = `${Boolean(auth.authenticated)}:${auth.method || ""}`;
+    const authKey = `${Boolean(auth.authenticated)}:${auth.method || ""}:${isExpired}`;
     if (authKey !== lastAuthKey) {
       lastAuthKey = authKey;
-      if (auth.authenticated && auth.method !== "client_credentials") {
+      if (auth.authenticated && !isExpired && auth.method !== "client_credentials") {
         $("library-browser").classList.remove("hidden");
         $("btn-toggle-library").setAttribute("aria-expanded", "true");
         loadUserPlaylists();
         loadSpotifyDevices();
-      } else if (!$("library-browser").classList.contains("hidden")) {
+      } else if (!$("library-browser").classList.contains("hidden") && !isExpired) {
         loadUserPlaylists();
       }
     } else if (libraryLoaded && !$("library-browser").classList.contains("hidden") && (snap.playlist_uri || "") !== lastRenderedLibraryURI) {
@@ -729,20 +789,97 @@
   $("form-token").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fb = $("auth-feedback");
+    const accessTok = $("input-access-token").value.trim();
+    const refreshTok = $("input-refresh-token").value.trim();
+    const clientID = ($("input-token-client-id") ? $("input-token-client-id").value.trim() : "");
+    const expRaw = ($("input-token-expires-in") ? $("input-token-expires-in").value.trim() : "");
+    const expiresIn = expRaw ? parseInt(expRaw, 10) : 0;
+    if (!accessTok && !refreshTok) {
+      setFeedback(fb, "Paste an Access Token or a Refresh Token (+ Client ID).", "error");
+      return;
+    }
     setFeedback(fb, "Validating and storing Spotify token...", "");
     try {
       await postJSON("/api/auth/spotify", {
         mode: "token",
-        access_token: $("input-access-token").value.trim(),
-        refresh_token: $("input-refresh-token").value.trim(),
+        access_token: accessTok,
+        refresh_token: refreshTok,
+        client_id: clientID,
+        expires_in: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 0,
       });
       $("input-access-token").value = "";
       $("input-refresh-token").value = "";
-      setFeedback(fb, "Spotify token injected into engine memory.", "ok");
+      setFeedback(fb, "Spotify token stored in engine.", "ok");
+      loadUserPlaylists();
+      loadSpotifyDevices();
     } catch (err) {
       setFeedback(fb, err.message, "error");
     }
   });
+
+  const authRefreshBtn = $("btn-auth-refresh");
+  if (authRefreshBtn) {
+    authRefreshBtn.addEventListener("click", async () => {
+      const fb = $("auth-feedback");
+      authRefreshBtn.disabled = true;
+      setFeedback(fb, "Refreshing Spotify access token...", "");
+      try {
+        await postJSON("/api/auth/spotify/refresh");
+        authExpiredNotified = false;
+        setFeedback(fb, "Spotify token refreshed!", "ok");
+        showNotice("Spotify token refreshed", 4000);
+        loadUserPlaylists();
+        loadSpotifyDevices();
+      } catch (err) {
+        setFeedback(fb, err.message, "error");
+        showNotice(err.message, 6000);
+      } finally {
+        authRefreshBtn.disabled = false;
+      }
+    });
+  }
+
+  const authReauthBtn = $("btn-auth-reauth");
+  if (authReauthBtn) {
+    authReauthBtn.addEventListener("click", async () => {
+      const fb = $("auth-feedback");
+      const clientID = ($("input-client-id").value || (lastSnapshot && lastSnapshot.auth && lastSnapshot.auth.client_id) || "").trim();
+      if (!clientID) {
+        switchAuthTab("oauth");
+        $("input-client-id").focus();
+        setFeedback(fb, "Enter your Spotify Client ID below and click Authorize with Spotify.", "error");
+        return;
+      }
+      const redirectUri = $("input-redirect-uri").value.trim() || DEFAULT_HTTPS_CALLBACK;
+      authReauthBtn.disabled = true;
+      setFeedback(fb, "Starting Spotify OAuth re-authorization...", "");
+      try {
+        const data = await postJSON("/api/auth/spotify", {
+          mode: "oauth",
+          client_id: clientID,
+          client_secret: $("input-client-secret").value.trim(),
+          redirect_url: redirectUri,
+          return_origin: window.location.origin,
+        });
+        if (data.auth_url) {
+          const autoReturn =
+            redirectUri.startsWith(window.location.origin) ||
+            redirectUri === DEFAULT_HTTPS_CALLBACK;
+          if (autoReturn) {
+            window.location.href = data.auth_url;
+          } else {
+            window.open(data.auth_url, "_blank", "noopener");
+            switchAuthTab("oauth");
+            setFeedback(fb, "Spotify login opened in a new tab. Paste the redirected callback URL below.", "ok");
+          }
+        }
+      } catch (err) {
+        setFeedback(fb, err.message, "error");
+      } finally {
+        authReauthBtn.disabled = false;
+      }
+    });
+  }
 
   $("btn-auth-upgrade").addEventListener("click", () => {
     switchAuthTab("oauth");

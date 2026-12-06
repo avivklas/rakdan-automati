@@ -128,17 +128,17 @@ RAKDAN_AUTH_USER=dj
 RAKDAN_AUTH_PASS=your-password
 ```
 
-### Spotify Speaker Privacy (Hidden From Other Wi-Fi Devices)
+### Spotify Speaker Visibility & Privacy (`Rakdan Automati` in Spotify App)
 
-By default (`RAKDAN_LIBRESPOT_DISCOVERY=false`), `rakdan-librespot` automatically disables LAN/mDNS Zeroconf discovery (`--disable-discovery`) as soon as your Spotify account is paired once and cached in `/var/lib/rakdan-automati/librespot-cache/credentials.json`. Other phones and accounts on the same Wi-Fi will not see `"Rakdan Automati"` in their Spotify app, while your own account continues to control it normally over Spotify Connect.
+By default (`RAKDAN_LIBRESPOT_DISCOVERY=true`), `rakdan-librespot` keeps LAN/mDNS Zeroconf discovery enabled (and ensures `avahi-daemon` is active) so `"Rakdan Automati"` reliably appears in your Spotify app's **Devices** menu on the same Wi-Fi network.
 
 - **Re-pair a different Spotify account:**
+  Tap `"Rakdan Automati"` in the Spotify app on the desired account, or clear cached credentials and restart:
   ```bash
   sudo rm -f /var/lib/rakdan-automati/librespot-cache/credentials.json
   sudo systemctl restart rakdan-librespot
   ```
-  It will briefly re-enable LAN discovery for one-time pairing and automatically lock back down right after you tap `"Rakdan Automati"` in Spotify.
-- **Keep speaker visible to other accounts on your Wi-Fi:** set `RAKDAN_LIBRESPOT_DISCOVERY=true` in `/etc/rakdan-automati/rakdan-automati.env` (or pass `--lan-discovery` to `install.sh`) and run `sudo systemctl restart rakdan-librespot`.
+- **Optional private mode (hide speaker from LAN discovery after pairing):** pass `--private-speaker` to `install.sh` or set `RAKDAN_LIBRESPOT_DISCOVERY=false` in `/etc/rakdan-automati/rakdan-automati.env` and run `sudo systemctl restart rakdan-librespot`. Note that disabling LAN discovery (`--disable-discovery`) can hide the speaker from idle Spotify Connect discovery on some networks/accounts; set it back to `true` if `"Rakdan Automati"` disappears from the Spotify app.
 
 ## Local Development & Building
 

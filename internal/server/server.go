@@ -85,6 +85,7 @@ func (s *Server) registerRoutes() {
 	// Spotify OAuth2 callback & runtime auth API.
 	s.mux.HandleFunc("/callback", s.handleSpotifyCallback)
 	s.mux.HandleFunc("/api/auth/spotify", s.handleSpotifyAuth)
+	s.mux.HandleFunc("/api/auth/spotify/refresh", s.handleSpotifyRefresh)
 	s.mux.HandleFunc("/api/auth/spotify/logout", s.handleSpotifyLogout)
 
 	// Engine status, Spotify Connect speakers & playlist management.
@@ -144,7 +145,7 @@ func isHTTPSRequest(r *http.Request) bool {
 }
 
 type spotifyAuthRequest struct {
-	Mode         string `json:"mode"` // "client_credentials", "oauth", "callback", or "token"
+	Mode         string `json:"mode"` // "client_credentials", "oauth", "callback", "token", or "refresh"
 	ClientID     string `json:"client_id"`
 	ClientSecret string `json:"client_secret"`
 	RedirectURL  string `json:"redirect_url"`
@@ -172,7 +173,7 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case req.CallbackURL != "" || req.Code != "":
 			mode = "callback"
-		case req.AccessToken != "":
+		case req.AccessToken != "" || req.RefreshToken != "":
 			mode = "token"
 		default:
 			mode = "oauth"
@@ -191,12 +192,27 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "token":
-		if err := s.spotify.InjectToken(r.Context(), req.AccessToken, req.RefreshToken, req.ExpiresIn); err != nil {
+		if err := s.spotify.InjectTokenWithClient(r.Context(), req.AccessToken, req.RefreshToken, req.ClientID, req.ClientSecret, req.ExpiresIn); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status": "authenticated",
+			"auth":   s.spotify.Status(),
+		})
+
+	case "refresh":
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		if err := s.spotify.RefreshToken(ctx); err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": err.Error(),
+				"auth":  s.spotify.Status(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "refreshed",
 			"auth":   s.spotify.Status(),
 		})
 
@@ -246,8 +262,28 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		})
 
 	default:
-		writeError(w, http.StatusBadRequest, "mode must be 'client_credentials', 'oauth', 'callback', or 'token'")
+		writeError(w, http.StatusBadRequest, "mode must be 'client_credentials', 'oauth', 'callback', 'token', or 'refresh'")
 	}
+}
+
+func (s *Server) handleSpotifyRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	if err := s.spotify.RefreshToken(ctx); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": err.Error(),
+			"auth":  s.spotify.Status(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "refreshed",
+		"auth":   s.spotify.Status(),
+	})
 }
 
 func (s *Server) handleSpotifyCallback(w http.ResponseWriter, r *http.Request) {
