@@ -27,6 +27,7 @@ type Server struct {
 	spotify    *spotifyclient.Manager
 	monitor    *audio.MonitorHub
 	sysVol     audio.SystemVolumeController
+	publicURL  string
 	mux        *http.ServeMux
 	upgrader   websocket.Upgrader
 }
@@ -52,6 +53,11 @@ func New(controller *dj.Controller, sp *spotifyclient.Manager, monitor *audio.Mo
 // SetSystemVolume attaches the Raspberry Pi / host OS hardware mixer volume controller.
 func (s *Server) SetSystemVolume(sv audio.SystemVolumeController) {
 	s.sysVol = sv
+}
+
+// SetPublicURL records the optional public HTTPS URL (e.g. via swii.sh) for status/UI reporting.
+func (s *Server) SetPublicURL(publicURL string) {
+	s.publicURL = strings.TrimSpace(publicURL)
 }
 
 // Handler returns the root http.Handler.
@@ -83,6 +89,7 @@ func (s *Server) registerRoutes() {
 
 	// Engine status, Spotify Connect speakers & playlist management.
 	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/ingress", s.handleIngress)
 	s.mux.HandleFunc("/api/spotify/devices", s.handleListDevices)
 	s.mux.HandleFunc("/api/spotify/device", s.handleSelectDevice)
 	s.mux.HandleFunc("/api/playlists", s.handleListPlaylists)
@@ -112,6 +119,28 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.controller.Snapshot())
+}
+
+func (s *Server) handleIngress(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"swiish_enabled": s.publicURL != "",
+		"public_url":     s.publicURL,
+	})
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil || contextHasPublicHTTPS(r.Context()) {
+		return true
+	}
+	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return strings.EqualFold(proto, "https")
 }
 
 type spotifyAuthRequest struct {
@@ -186,9 +215,10 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "oauth":
+		httpsReq := isHTTPSRequest(r)
 		redirectURL := strings.TrimSpace(req.RedirectURL)
 		if redirectURL == "" {
-			if r.TLS != nil {
+			if httpsReq {
 				redirectURL = fmt.Sprintf("https://%s/callback", r.Host)
 			} else {
 				// Use trusted static GitHub Pages HTTPS callback relay by default so Spotify
@@ -199,7 +229,7 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		returnOrigin := strings.TrimSpace(req.ReturnOrigin)
 		if returnOrigin == "" && r.Host != "" {
 			scheme := "http"
-			if r.TLS != nil {
+			if httpsReq {
 				scheme = "https"
 			}
 			returnOrigin = fmt.Sprintf("%s://%s", scheme, r.Host)
