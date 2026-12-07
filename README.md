@@ -78,7 +78,7 @@ Rakdan Automati integrates directly with the [swii.sh](https://swii-sh.netlify.a
 
 ```bash
 export RAKDAN_SWIISH=true
-export SWIISH_GATEWAY=swii.sh:5858          # default when RAKDAN_SWIISH=true
+export SWIISH_GATEWAY=edge.swii.sh:5858     # default when RAKDAN_SWIISH=true
 export SWIISH_NETWORK_ID=my-network
 export SWIISH_AUTH_TOKEN=swt1....
 export SWIISH_PORTAL_NAME=rakdan            # serves https://rakdan.swii.sh

@@ -14,7 +14,7 @@ import (
 	swiish "github.com/swii-sh/swii.sh-sdk-go"
 )
 
-const DefaultSwiishGateway = "swii.sh:5858"
+const DefaultSwiishGateway = "edge.swii.sh:5858"
 
 type publicHTTPSContextKey struct{}
 
@@ -221,6 +221,7 @@ func FormatSwiishPublicURL(cfg swiish.Config) string {
 			host = name
 		} else if name != "" {
 			if gwHost, _, err := net.SplitHostPort(strings.TrimSpace(cfg.GatewayAddr)); err == nil && gwHost != "" && net.ParseIP(gwHost) == nil {
+				gwHost = strings.TrimPrefix(gwHost, "edge.")
 				host = name + "." + gwHost
 			} else {
 				host = name

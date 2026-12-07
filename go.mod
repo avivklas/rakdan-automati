@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/swii-sh/swii.sh-proto v0.0.0-20261206124322-8fa28cd10785
-	github.com/swii-sh/swii.sh-sdk-go v0.0.0-20261206124623-718ca02c9c0d
+	github.com/swii-sh/swii.sh-sdk-go v0.0.0-20261207215816-55c0e2792d36
 	github.com/zmb3/spotify/v2 v2.4.3
 	golang.org/x/oauth2 v0.38.0
 )

@@ -15,7 +15,7 @@ set -euo pipefail
 #   --swiish-name NAME        swii.sh portal name (e.g. my-dj -> https://my-dj.swii.sh)
 #   --swiish-network ID       swii.sh overlay network / realm ID
 #   --swiish-token TOKEN      swii.sh swt1. capability token or shared token
-#   --swiish-gateway ADDR     swii.sh gateway address (default: swii.sh:5858)
+#   --swiish-gateway ADDR     swii.sh gateway address (default: edge.swii.sh:5858)
 #   --swiish-sni HOSTNAME     Custom domain SNI with automatic ACME TLS
 #   --swiish-oidc-issuer URL  OIDC issuer URL to protect the public portal
 #   --swiish-oidc-client-id   OIDC client ID for the public portal
@@ -30,7 +30,7 @@ VERSION="${RAKDAN_VERSION:-latest}"
 DEMO_MODE="${RAKDAN_DEMO:-false}"
 TLS_MODE="${RAKDAN_TLS:-false}"
 SWIISH_MODE="${RAKDAN_SWIISH:-false}"
-SWIISH_GATEWAY_VAL="${SWIISH_GATEWAY:-swii.sh:5858}"
+SWIISH_GATEWAY_VAL="${SWIISH_GATEWAY:-edge.swii.sh:5858}"
 SWIISH_NETWORK_VAL="${SWIISH_NETWORK_ID:-}"
 SWIISH_TOKEN_VAL="${SWIISH_AUTH_TOKEN:-}"
 SWIISH_NAME_VAL="${SWIISH_PORTAL_NAME:-}"
@@ -316,7 +316,7 @@ EOF
 
 # Optional: Expose Web Remote publicly over HTTPS via swii.sh (https://swii.sh)
 # RAKDAN_SWIISH=true
-# SWIISH_GATEWAY=swii.sh:5858
+# SWIISH_GATEWAY=edge.swii.sh:5858
 # SWIISH_NETWORK_ID=my-network
 # SWIISH_AUTH_TOKEN=swt1....
 # SWIISH_PORTAL_NAME=rakdan
@@ -576,8 +576,9 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
   if [[ "${SWIISH_ACTIVE}" == "true" || "${SWIISH_ACTIVE}" == "1" ]]; then
     EFF_SNI="$(grep -E '^SWIISH_PORTAL_SNI=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
     EFF_NAME="$(grep -E '^SWIISH_PORTAL_NAME=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
-    EFF_GW="$(grep -E '^SWIISH_GATEWAY=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || echo "swii.sh:5858")"
+    EFF_GW="$(grep -E '^SWIISH_GATEWAY=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || echo "edge.swii.sh:5858")"
     EFF_GW_HOST="${EFF_GW%%:*}"
+    EFF_GW_HOST="${EFF_GW_HOST#edge.}"
     [[ -n "${EFF_GW_HOST}" ]] || EFF_GW_HOST="swii.sh"
     if [[ -n "${EFF_SNI}" ]]; then
       echo "  Public URL     : https://${EFF_SNI} (via swii.sh)"
