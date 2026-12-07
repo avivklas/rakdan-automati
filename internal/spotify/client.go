@@ -403,7 +403,9 @@ func (m *Manager) HandleCallback(r *http.Request) error {
 	}
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
 	state := strings.TrimSpace(r.URL.Query().Get("state"))
-	return m.exchangeAuthorizationCode(r.Context(), code, state, true)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+	defer cancel()
+	return m.exchangeAuthorizationCode(ctx, code, state, true)
 }
 
 // CompleteCallbackURL completes an in-progress OAuth2 PKCE flow when the user copies
@@ -473,7 +475,7 @@ func (m *Manager) exchangeAuthorizationCode(ctx context.Context, code, state str
 	}
 
 	httpClient := m.newOAuthHTTPClient(oauthCfg, tok)
-	client := spotify.New(httpClient, spotify.WithRetry(true))
+	client := m.newSpotifyClient(httpClient)
 
 	display := "Spotify Account"
 	if user, err := client.CurrentUser(ctx); err == nil && user != nil {
