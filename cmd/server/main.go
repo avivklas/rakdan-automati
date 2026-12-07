@@ -43,7 +43,7 @@ func main() {
 		authPass            = flag.String("auth-pass", envOrDefault("RAKDAN_AUTH_PASS", "AUTODJ_AUTH_PASS", ""), "Optional HTTP Basic Auth password to protect the Web Remote UI")
 		cueStrategy         = flag.String("strategy", envOrDefault("RAKDAN_STRATEGY", "AUTODJ_STRATEGY", "conservative"), "Auto cue-in/out & mix strategy: 'conservative', 'keep_the_beat', or 'mashup'")
 		swiishEnabled       = flag.Bool("swiish", envBoolOrDefault("RAKDAN_SWIISH", "AUTODJ_SWIISH", false), "Expose the Web Remote publicly over HTTPS via swii.sh alongside the LAN server")
-		swiishGateway       = flag.String("swiish-gateway", "", "swii.sh gateway QUIC address (env: SWIISH_GATEWAY, default: swii.sh:5858)")
+		swiishGateway       = flag.String("swiish-gateway", "", "swii.sh gateway QUIC address (env: SWIISH_GATEWAY, default: edge.swii.sh:5858)")
 		swiishNetwork       = flag.String("swiish-network", "", "swii.sh overlay network / realm ID (env: SWIISH_NETWORK_ID)")
 		swiishToken         = flag.String("swiish-token", "", "swii.sh shared or swt1. capability token (env: SWIISH_AUTH_TOKEN)")
 		swiishCert          = flag.String("swiish-cert", "", "swii.sh client mTLS certificate path (env: SWIISH_AUTH_CERT)")

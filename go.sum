@@ -125,8 +125,8 @@ github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/swii-sh/swii.sh-proto v0.0.0-20261206124322-8fa28cd10785 h1:r4TWvBZKizYKWgysz4BeFEm3dJzQMuHCr7qyaOWANdI=
 github.com/swii-sh/swii.sh-proto v0.0.0-20261206124322-8fa28cd10785/go.mod h1:I431L3gGHG8NB8U73H8dHl6lZIpnVeTRANLnKke6M2I=
-github.com/swii-sh/swii.sh-sdk-go v0.0.0-20261206124623-718ca02c9c0d h1:lvqojcTxMCZl4NDqotaF8n23W8Fh4WAD9CW7pA2sLBo=
-github.com/swii-sh/swii.sh-sdk-go v0.0.0-20261206124623-718ca02c9c0d/go.mod h1:JxRu04APjXtHf+IGubS+xJGbAqLEf8aScpq8zgvt6/k=
+github.com/swii-sh/swii.sh-sdk-go v0.0.0-20261207215816-55c0e2792d36 h1:kmRp2SqeWEEivULiV1grrYDvW3SFOR86zHHOAN3jSyc=
+github.com/swii-sh/swii.sh-sdk-go v0.0.0-20261207215816-55c0e2792d36/go.mod h1:0pLa+YfLCADUOSs5v89KP2zFm+3CleeeIRzEAM2ya04=
 github.com/vmihailenco/msgpack/v5 v5.4.1 h1:cQriyiUvjTwOHg8QZaPihLWeRAAVoCpE00IUPn0Bjt8=
 github.com/vmihailenco/msgpack/v5 v5.4.1/go.mod h1:GaZTsDaehaPpQVyxrf5mtQlH+pc21PIudVV/E3rRQok=
 github.com/vmihailenco/tagparser/v2 v2.0.0 h1:y09buUbR+b5aycVFQs/g70pqKVZNBmxwAhO7/IwNM9g=

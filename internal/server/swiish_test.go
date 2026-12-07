@@ -142,6 +142,11 @@ func TestFormatSwiishPublicURL(t *testing.T) {
 		want string
 	}{
 		{
+			name: "edge_subdomain",
+			cfg:  swiish.Config{GatewayAddr: "edge.swii.sh:5858", Name: "party-dj", Scheme: "http"},
+			want: "https://party-dj.swii.sh",
+		},
+		{
 			name: "subdomain",
 			cfg:  swiish.Config{GatewayAddr: "swii.sh:5858", Name: "party-dj", Scheme: "http"},
 			want: "https://party-dj.swii.sh",
