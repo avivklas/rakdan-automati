@@ -184,6 +184,13 @@ func (s *Server) resolveOAuthRedirect(r *http.Request, redirectURL, returnOrigin
 	return redirectURL, returnOrigin
 }
 
+// detachedRequestContext derives a bounded context from r that preserves context values
+// (such as swii.sh identity/HTTPS markers) without canceling prematurely when a QUIC
+// ingress or reverse proxy half-closes the request read side before the response is written.
+func detachedRequestContext(r *http.Request, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
+}
+
 func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -209,7 +216,9 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 
 	switch mode {
 	case "client_credentials":
-		if err := s.spotify.AuthenticateClientCredentials(r.Context(), req.ClientID, req.ClientSecret); err != nil {
+		ctx, cancel := detachedRequestContext(r, 15*time.Second)
+		defer cancel()
+		if err := s.spotify.AuthenticateClientCredentials(ctx, req.ClientID, req.ClientSecret); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -219,7 +228,9 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "token":
-		if err := s.spotify.InjectTokenWithClient(r.Context(), req.AccessToken, req.RefreshToken, req.ClientID, req.ClientSecret, req.ExpiresIn); err != nil {
+		ctx, cancel := detachedRequestContext(r, 15*time.Second)
+		defer cancel()
+		if err := s.spotify.InjectTokenWithClient(ctx, req.AccessToken, req.RefreshToken, req.ClientID, req.ClientSecret, req.ExpiresIn); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -229,7 +240,7 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "refresh":
-		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		ctx, cancel := detachedRequestContext(r, 12*time.Second)
 		defer cancel()
 		if err := s.spotify.RefreshToken(ctx); err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -248,7 +259,9 @@ func (s *Server) handleSpotifyAuth(w http.ResponseWriter, r *http.Request) {
 		if pasted == "" {
 			pasted = strings.TrimSpace(req.Code)
 		}
-		if err := s.spotify.CompleteCallbackURL(r.Context(), pasted); err != nil {
+		ctx, cancel := detachedRequestContext(r, 20*time.Second)
+		defer cancel()
+		if err := s.spotify.CompleteCallbackURL(ctx, pasted); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -282,7 +295,7 @@ func (s *Server) handleSpotifyRefresh(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	ctx, cancel := detachedRequestContext(r, 12*time.Second)
 	defer cancel()
 	if err := s.spotify.RefreshToken(ctx); err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
@@ -321,7 +334,9 @@ func (s *Server) handleSpotifyReconnect(w http.ResponseWriter, r *http.Request) 
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "client_credentials" {
-		if err := s.spotify.AuthenticateClientCredentials(r.Context(), req.ClientID, req.ClientSecret); err != nil {
+		ctx, cancel := detachedRequestContext(r, 15*time.Second)
+		defer cancel()
+		if err := s.spotify.AuthenticateClientCredentials(ctx, req.ClientID, req.ClientSecret); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -394,7 +409,7 @@ func (s *Server) handleListPlaylists(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := detachedRequestContext(r, 15*time.Second)
 	defer cancel()
 
 	playlists, err := s.spotify.ListUserPlaylists(ctx)
@@ -426,7 +441,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := detachedRequestContext(r, 10*time.Second)
 	defer cancel()
 
 	snap := s.controller.Snapshot()
@@ -472,7 +487,9 @@ func (s *Server) handleSelectDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "device_id is required")
 		return
 	}
-	if err := s.controller.SendCommand(r.Context(), dj.Command{
+	ctx, cancel := detachedRequestContext(r, 10*time.Second)
+	defer cancel()
+	if err := s.controller.SendCommand(ctx, dj.Command{
 		Type:       dj.CmdSelectDevice,
 		DeviceID:   req.DeviceID,
 		DeviceName: req.DeviceName,
@@ -502,7 +519,9 @@ func (s *Server) handlePlayTrack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	if err := s.controller.SendCommand(r.Context(), dj.Command{
+	ctx, cancel := detachedRequestContext(r, 10*time.Second)
+	defer cancel()
+	if err := s.controller.SendCommand(ctx, dj.Command{
 		Type:       dj.CmdPlayTrack,
 		TrackIndex: req.Index,
 	}); err != nil {
@@ -522,7 +541,9 @@ func (s *Server) handleQueueNext(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	if err := s.controller.SendCommand(r.Context(), dj.Command{
+	ctx, cancel := detachedRequestContext(r, 10*time.Second)
+	defer cancel()
+	if err := s.controller.SendCommand(ctx, dj.Command{
 		Type:       dj.CmdQueueNext,
 		TrackIndex: req.Index,
 	}); err != nil {
@@ -569,7 +590,7 @@ func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
 		name = "Demo Electronic Party Set"
 		tracks = audio.DemoPartyPlaylist()
 	} else {
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		ctx, cancel := detachedRequestContext(r, 20*time.Second)
 		defer cancel()
 		name, tracks, err = s.spotify.FetchPlaylist(ctx, uri)
 		if err != nil {
@@ -580,7 +601,9 @@ func (s *Server) handleLoadPlaylist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Printf("[playlist] loaded %q (%s) with %d tracks (mode=%s)", name, uri, len(tracks), mode)
-	err = s.controller.SendCommand(r.Context(), dj.Command{
+	cmdCtx, cmdCancel := detachedRequestContext(r, 10*time.Second)
+	defer cmdCancel()
+	err = s.controller.SendCommand(cmdCtx, dj.Command{
 		Type:         dj.CmdLoadPlaylist,
 		PlaylistName: name,
 		PlaylistURI:  uri,
@@ -620,7 +643,9 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mode := dj.ParsePlaybackMode(req.Mode)
-	if err := s.controller.SendCommand(r.Context(), dj.Command{Type: dj.CmdSetMode, Mode: mode}); err != nil {
+	ctx, cancel := detachedRequestContext(r, 10*time.Second)
+	defer cancel()
+	if err := s.controller.SendCommand(ctx, dj.Command{Type: dj.CmdSetMode, Mode: mode}); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -642,7 +667,9 @@ func (s *Server) handleSetStrategy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	strategy := dj.ParseCueStrategy(req.Strategy)
-	if err := s.controller.SendCommand(r.Context(), dj.Command{Type: dj.CmdSetStrategy, Strategy: strategy}); err != nil {
+	ctx, cancel := detachedRequestContext(r, 10*time.Second)
+	defer cancel()
+	if err := s.controller.SendCommand(ctx, dj.Command{Type: dj.CmdSetStrategy, Strategy: strategy}); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -668,7 +695,9 @@ func (s *Server) handleSetVolume(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "volume or muted is required")
 		return
 	}
-	if err := s.controller.SendCommand(r.Context(), dj.Command{
+	ctx, cancel := detachedRequestContext(r, 10*time.Second)
+	defer cancel()
+	if err := s.controller.SendCommand(ctx, dj.Command{
 		Type:   dj.CmdSetVolume,
 		Volume: req.Volume,
 		Muted:  req.Muted,
@@ -697,7 +726,7 @@ func (s *Server) handleSystemVolume(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		ctx, cancel := detachedRequestContext(r, 3*time.Second)
 		defer cancel()
 		writeJSON(w, http.StatusOK, s.sysVol.Refresh(ctx))
 
@@ -711,7 +740,7 @@ func (s *Server) handleSystemVolume(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "volume_percent or muted is required")
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		ctx, cancel := detachedRequestContext(r, 4*time.Second)
 		defer cancel()
 
 		var (
@@ -745,7 +774,9 @@ func (s *Server) handleControl(cmdType dj.CommandType) http.HandlerFunc {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		if err := s.controller.SendCommand(r.Context(), dj.Command{Type: cmdType}); err != nil {
+		ctx, cancel := detachedRequestContext(r, 10*time.Second)
+		defer cancel()
+		if err := s.controller.SendCommand(ctx, dj.Command{Type: cmdType}); err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}

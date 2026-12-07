@@ -440,3 +440,53 @@ func TestDisconnectAndReconnectPersistence(t *testing.T) {
 		t.Fatalf("expected token file removed after Disconnect(true), stat err=%v", err)
 	}
 }
+
+func TestHandleCallbackWithCanceledRequestContext(t *testing.T) {
+	mockSpotify := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "exchanged-access-token",
+				"refresh_token": "exchanged-refresh-token",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+		case "/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           "aviv",
+				"display_name": "Aviv",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSpotify.Close()
+
+	mgr := NewManager("")
+	mgr.tokenURL = mockSpotify.URL + "/api/token"
+	mgr.apiBaseURL = mockSpotify.URL
+
+	authURL, err := mgr.StartOAuthFlow("my-client-id", "", "https://rakdan.swii.sh/callback")
+	if err != nil {
+		t.Fatalf("StartOAuthFlow failed: %v", err)
+	}
+	u, err := http.NewRequest(http.MethodGet, authURL, nil)
+	if err != nil {
+		t.Fatalf("parse authURL: %v", err)
+	}
+	state := u.URL.Query().Get("state")
+
+	// Simulate a half-closed QUIC/proxy request whose context is already canceled before HandleCallback runs.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cbReq := httptest.NewRequest(http.MethodGet, "/callback?code=auth-code-123&state="+state, nil).WithContext(canceledCtx)
+
+	if err := mgr.HandleCallback(cbReq); err != nil {
+		t.Fatalf("HandleCallback with canceled request context failed: %v", err)
+	}
+	st := mgr.Status()
+	if !st.Authenticated || st.Method != "oauth_pkce" || st.UserDisplay != "Aviv" {
+		t.Fatalf("unexpected auth status after HandleCallback: %+v", st)
+	}
+}
