@@ -72,16 +72,16 @@ Once installed, open `http://<raspberry-pi-ip>:8080` from any phone or laptop on
 
 ## Public HTTPS Access via swii.sh (Zero Open Ports)
 
-Rakdan Automati integrates directly with the [swii.sh](https://swii-sh.netlify.app/) Go SDK ([`github.com/swii-sh/swii.sh-sdk-go`](https://github.com/swii-sh/swii.sh-sdk-go)) so your Raspberry Pi dials out over QUIC and exposes the Web Remote publicly at `https://<portal>.swii.sh` (or a custom domain with automatic ACME TLS) alongside your local LAN server (`:8080`).
+Rakdan Automati integrates directly with the [swii.sh](https://swii.sh) Go SDK ([`github.com/swii-sh/swii.sh-sdk-go`](https://github.com/swii-sh/swii.sh-sdk-go)) so your Raspberry Pi dials out over QUIC and exposes the Web Remote publicly at `https://<portal>.<org>.swii.sh` (or `https://<portal>.<domain>` on a verified custom domain) alongside your local LAN server (`:8080`).
 
 ### Quick Start (CLI / Environment Variables)
 
 ```bash
 export RAKDAN_SWIISH=true
 export SWIISH_GATEWAY=edge.swii.sh:5858     # default when RAKDAN_SWIISH=true
-export SWIISH_NETWORK_ID=my-network
-export SWIISH_AUTH_TOKEN=swt1....
-export SWIISH_PORTAL_NAME=rakdan            # serves https://rakdan.swii.sh
+export SWIISH_ORG=my-org                   # serves https://rakdan.my-org.swii.sh
+export SWIISH_AUTH_TOKEN=swt1....          # org-bound swt1. capability token
+export SWIISH_PORTAL_NAME=rakdan
 
 # Optional: protect the public portal with OIDC (or Auth Pole) at the swii.sh gateway
 export SWIISH_OIDC_ISSUER=https://authpole.swii.sh/organizations/my-org
@@ -95,14 +95,15 @@ Or pass flags to the 1-click Raspberry Pi installer (or edit `/etc/rakdan-automa
 ```bash
 curl -fsSL https://raw.githubusercontent.com/avivklas/rakdan-automati/main/install.sh | sudo bash -s -- \
   --swiish \
+  --swiish-org my-org \
   --swiish-name rakdan \
-  --swiish-network my-network \
   --swiish-token swt1....
 ```
 
+- **Organizations & Network ID**: `SWIISH_ORG` (`-swiish-org` / `--swiish-org`) scopes your portal to a multitenant organization (`https://<portal>.<org>.swii.sh`) and acts as the default for `SWIISH_NETWORK_ID` when `SWIISH_NETWORK_ID` is unset.
 - **Authentication**: When `SWIISH_OIDC_ISSUER` (or `SWIISH_AUTHPOLE_*`) is configured, the `swii.sh` gateway enforces OIDC login and Rakdan Automati verifies the signed `swiish.RequestIdentity(r)` proof on every request without double-prompting for HTTP Basic Auth. When OIDC is not configured, the public listener falls back to `RAKDAN_AUTH_USER` / `RAKDAN_AUTH_PASS` Basic Auth if set.
-- **Custom Domains (Automatic ACME)**: Set `SWIISH_PORTAL_TLS_ENABLED=true` and `SWIISH_PORTAL_SNI=dj.example.com` (or pass `--swiish-sni dj.example.com` / `-swiish-tls -swiish-sni dj.example.com`) with a DNS `CNAME` pointing to `swii.sh`.
-- **Direct Spotify OAuth Callback**: When opened over `https://<portal>.swii.sh` (or your custom domain), Spotify Setup automatically uses `https://<your-public-host>/callback` directly.
+- **Custom Domains**: Set `SWIISH_DOMAIN=example.com` (or `-swiish-domain example.com` / `--swiish-domain example.com`) to expose `https://<portal>.<domain>` (without the org slug, deriving `SNI` automatically), or set explicit `SWIISH_PORTAL_SNI=dj.example.com` (`-swiish-sni` / `--swiish-sni`). Add `SWIISH_PORTAL_TLS_ENABLED=true` (`-swiish-tls` / `--swiish-tls`) for automatic ACME TLS.
+- **Direct Spotify OAuth Callback**: When opened over `https://<portal>.<org>.swii.sh` (or your custom domain), Spotify Setup automatically uses `https://<your-public-host>/callback` directly.
 
 ## Connect Spotify at Runtime (Trusted HTTPS Callback, Zero Pi TLS Needed)
 

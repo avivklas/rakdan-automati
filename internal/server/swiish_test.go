@@ -22,7 +22,8 @@ func clearSwiishEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"RAKDAN_SWIISH", "AUTODJ_SWIISH",
-		"SWIISH_GATEWAY", "SWIISH_NETWORK_ID", "SWIISH_AUTH_TOKEN",
+		"SWIISH_GATEWAY", "SWIISH_ORG", "SWIISH_DOMAIN",
+		"SWIISH_NETWORK_ID", "SWIISH_AUTH_TOKEN",
 		"SWIISH_AUTH_CERT", "SWIISH_AUTH_KEY", "SWIISH_AUTH_CA",
 		"SWIISH_SCHEME", "SWIISH_PORTAL_NAME",
 		"SWIISH_PORTAL_TLS_ENABLED", "SWIISH_PORTAL_SNI",
@@ -46,8 +47,8 @@ func TestBuildSwiishClientConfigDisabledAndAutoEnable(t *testing.T) {
 		t.Fatalf("expected disabled with nil err, got enabled=%v err=%v", enabled, err)
 	}
 
-	// Auto-enabled when portal name + token + network are set in SWIISH_* env vars.
-	t.Setenv("SWIISH_NETWORK_ID", "party-net")
+	// Auto-enabled when portal name + token + org are set in SWIISH_* env vars.
+	t.Setenv("SWIISH_ORG", "acme")
 	t.Setenv("SWIISH_PORTAL_NAME", "my-dj")
 	t.Setenv("SWIISH_AUTH_TOKEN", "swt1.secret")
 
@@ -55,8 +56,18 @@ func TestBuildSwiishClientConfigDisabledAndAutoEnable(t *testing.T) {
 	if err != nil || !enabled {
 		t.Fatalf("expected auto-enabled, got enabled=%v err=%v", enabled, err)
 	}
-	if cfg.GatewayAddr != DefaultSwiishGateway || cfg.Scheme != "http" || cfg.Name != "my-dj" || cfg.NetworkID != "party-net" {
+	if cfg.GatewayAddr != DefaultSwiishGateway || cfg.Scheme != "http" || cfg.Name != "my-dj" || cfg.Org != "acme" || cfg.NetworkID != "acme" {
 		t.Fatalf("unexpected resolved config: %+v", cfg)
+	}
+
+	// Explicit SWIISH_NETWORK_ID overrides Org fallback while preserving Org.
+	t.Setenv("SWIISH_NETWORK_ID", "party-net")
+	cfg, enabled, err = BuildSwiishClientConfig(SwiishOptions{})
+	if err != nil || !enabled {
+		t.Fatalf("expected auto-enabled with explicit network, got enabled=%v err=%v", enabled, err)
+	}
+	if cfg.Org != "acme" || cfg.NetworkID != "party-net" {
+		t.Fatalf("expected Org=acme and NetworkID=party-net, got %+v", cfg)
 	}
 
 	// Explicit Enabled=false overrides auto-enable.
@@ -66,13 +77,66 @@ func TestBuildSwiishClientConfigDisabledAndAutoEnable(t *testing.T) {
 	}
 }
 
+func TestBuildSwiishClientConfigMultitenantDomainAndPrecedence(t *testing.T) {
+	clearSwiishEnv(t)
+
+	t.Setenv("SWIISH_ORG", "acme")
+	t.Setenv("SWIISH_DOMAIN", "acme.com")
+	t.Setenv("SWIISH_PORTAL_NAME", "rakdan")
+	t.Setenv("SWIISH_AUTH_TOKEN", "swt1.tok")
+
+	cfg, enabled, err := BuildSwiishClientConfig(SwiishOptions{})
+	if err != nil || !enabled {
+		t.Fatalf("unexpected error: enabled=%v err=%v", enabled, err)
+	}
+	if cfg.Org != "acme" || cfg.NetworkID != "acme" || cfg.Domain != "acme.com" {
+		t.Fatalf("unexpected multitenant fields: %+v", cfg)
+	}
+	if cfg.PortalTLS == nil || cfg.PortalTLS.SNI != "rakdan.acme.com" || cfg.PortalTLS.Enabled {
+		t.Fatalf("expected derived PortalTLS SNI rakdan.acme.com with Enabled=false, got %+v", cfg.PortalTLS)
+	}
+
+	// Explicit SNI takes precedence over Domain, and already-qualified Name avoids double-appending.
+	explicitSNI, _, err := BuildSwiishClientConfig(SwiishOptions{
+		Enabled:         true,
+		EnabledExplicit: true,
+		Org:             "acme",
+		Domain:          "acme.com",
+		AuthToken:       "swt1.tok",
+		Name:            "rakdan",
+		TLSEnabled:      true,
+		SNI:             "custom.acme.com",
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if explicitSNI.PortalTLS == nil || !explicitSNI.PortalTLS.Enabled || explicitSNI.PortalTLS.SNI != "custom.acme.com" {
+		t.Fatalf("unexpected explicit SNI PortalTLS: %+v", explicitSNI.PortalTLS)
+	}
+
+	qualified, _, err := BuildSwiishClientConfig(SwiishOptions{
+		Enabled:         true,
+		EnabledExplicit: true,
+		Org:             "acme",
+		Domain:          ".ACME.com",
+		AuthToken:       "swt1.tok",
+		Name:            "rakdan.acme.com",
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if qualified.PortalTLS == nil || qualified.PortalTLS.SNI != "rakdan.acme.com" {
+		t.Fatalf("expected already-qualified SNI rakdan.acme.com, got %+v", qualified.PortalTLS)
+	}
+}
+
 func TestBuildSwiishClientConfigValidationAndOIDC(t *testing.T) {
 	clearSwiishEnv(t)
 
 	if _, _, err := BuildSwiishClientConfig(SwiishOptions{Enabled: true, EnabledExplicit: true}); err == nil {
-		t.Fatal("expected error when NetworkID is missing")
+		t.Fatal("expected error when Org and NetworkID are missing")
 	}
-	if _, _, err := BuildSwiishClientConfig(SwiishOptions{Enabled: true, EnabledExplicit: true, NetworkID: "net"}); err == nil {
+	if _, _, err := BuildSwiishClientConfig(SwiishOptions{Enabled: true, EnabledExplicit: true, Org: "acme"}); err == nil {
 		t.Fatal("expected error when Name is missing")
 	}
 	if _, _, err := BuildSwiishClientConfig(SwiishOptions{Enabled: true, EnabledExplicit: true, NetworkID: "net", Name: "dj"}); err == nil {
@@ -117,7 +181,7 @@ func TestBuildSwiishClientConfigAuthPole(t *testing.T) {
 	cfg, enabled, err := BuildSwiishClientConfig(SwiishOptions{
 		Enabled:             true,
 		EnabledExplicit:     true,
-		NetworkID:           "dj-net",
+		Org:                 "acme",
 		AuthToken:           "swt1.tok",
 		Name:                "rakdan",
 		AuthPoleOrg:         "acme",
@@ -142,7 +206,22 @@ func TestFormatSwiishPublicURL(t *testing.T) {
 		want string
 	}{
 		{
-			name: "edge_subdomain",
+			name: "org_platform_portal",
+			cfg:  swiish.Config{GatewayAddr: "edge.swii.sh:5858", Org: "acme", Name: "party-dj", Scheme: "http"},
+			want: "https://party-dj.acme.swii.sh",
+		},
+		{
+			name: "org_custom_domain_portal",
+			cfg:  swiish.Config{GatewayAddr: "edge.swii.sh:5858", Org: "acme", Domain: "acme.com", Name: "party-dj", Scheme: "http"},
+			want: "https://party-dj.acme.com",
+		},
+		{
+			name: "org_custom_domain_qualified_name",
+			cfg:  swiish.Config{GatewayAddr: "edge.swii.sh:5858", Org: "acme", Domain: "acme.com", Name: "party-dj.acme.com", Scheme: "http"},
+			want: "https://party-dj.acme.com",
+		},
+		{
+			name: "edge_subdomain_legacy",
 			cfg:  swiish.Config{GatewayAddr: "edge.swii.sh:5858", Name: "party-dj", Scheme: "http"},
 			want: "https://party-dj.swii.sh",
 		},
@@ -153,7 +232,7 @@ func TestFormatSwiishPublicURL(t *testing.T) {
 		},
 		{
 			name: "custom_sni",
-			cfg:  swiish.Config{GatewayAddr: "swii.sh:5858", Name: "party-dj", PortalTLS: &swiish.PortalTLSConfig{Enabled: true, SNI: "dj.example.com"}},
+			cfg:  swiish.Config{GatewayAddr: "swii.sh:5858", Org: "acme", Domain: "acme.com", Name: "party-dj", PortalTLS: &swiish.PortalTLSConfig{Enabled: true, SNI: "dj.example.com"}},
 			want: "https://dj.example.com",
 		},
 		{

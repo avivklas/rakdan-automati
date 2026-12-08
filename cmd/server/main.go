@@ -44,15 +44,17 @@ func main() {
 		cueStrategy         = flag.String("strategy", envOrDefault("RAKDAN_STRATEGY", "AUTODJ_STRATEGY", "conservative"), "Auto cue-in/out & mix strategy: 'conservative', 'keep_the_beat', or 'mashup'")
 		swiishEnabled       = flag.Bool("swiish", envBoolOrDefault("RAKDAN_SWIISH", "AUTODJ_SWIISH", false), "Expose the Web Remote publicly over HTTPS via swii.sh alongside the LAN server")
 		swiishGateway       = flag.String("swiish-gateway", "", "swii.sh gateway QUIC address (env: SWIISH_GATEWAY, default: edge.swii.sh:5858)")
-		swiishNetwork       = flag.String("swiish-network", "", "swii.sh overlay network / realm ID (env: SWIISH_NETWORK_ID)")
-		swiishToken         = flag.String("swiish-token", "", "swii.sh shared or swt1. capability token (env: SWIISH_AUTH_TOKEN)")
+		swiishOrg           = flag.String("swiish-org", "", "swii.sh multitenant organization slug, e.g. 'acme' for <name>.acme.swii.sh (env: SWIISH_ORG)")
+		swiishDomain        = flag.String("swiish-domain", "", "swii.sh verified organization custom domain, e.g. 'acme.com' for <name>.acme.com (env: SWIISH_DOMAIN)")
+		swiishNetwork       = flag.String("swiish-network", "", "swii.sh overlay network / organization realm ID (env: SWIISH_NETWORK_ID, defaults to SWIISH_ORG)")
+		swiishToken         = flag.String("swiish-token", "", "swii.sh shared or org-bound swt1. capability token (env: SWIISH_AUTH_TOKEN)")
 		swiishCert          = flag.String("swiish-cert", "", "swii.sh client mTLS certificate path (env: SWIISH_AUTH_CERT)")
 		swiishKey           = flag.String("swiish-key", "", "swii.sh client mTLS private key path (env: SWIISH_AUTH_KEY)")
 		swiishCA            = flag.String("swiish-ca", "", "swii.sh CA certificate bundle path (env: SWIISH_AUTH_CA)")
 		swiishScheme        = flag.String("swiish-scheme", "", "swii.sh portal scheme (default: http, env: SWIISH_SCHEME)")
 		swiishName          = flag.String("swiish-name", "", "swii.sh public portal name (env: SWIISH_PORTAL_NAME)")
 		swiishTLS           = flag.Bool("swiish-tls", false, "Request an automatic ACME certificate on swii.sh (env: SWIISH_PORTAL_TLS_ENABLED)")
-		swiishSNI           = flag.String("swiish-sni", "", "Custom public hostname / SNI for swii.sh (env: SWIISH_PORTAL_SNI)")
+		swiishSNI           = flag.String("swiish-sni", "", "Explicit custom public hostname / SNI for swii.sh, overrides -swiish-domain (env: SWIISH_PORTAL_SNI)")
 		swiishInsecure      = flag.Bool("swiish-insecure", false, "Skip swii.sh gateway TLS verification (env: SWIISH_INSECURE_SKIP_VERIFY)")
 		swiishOIDCIssuer    = flag.String("swiish-oidc-issuer", "", "OIDC issuer URL to require login on the public swii.sh portal (env: SWIISH_OIDC_ISSUER)")
 		swiishOIDCClientID  = flag.String("swiish-oidc-client-id", "", "OIDC client ID for swii.sh (env: SWIISH_OIDC_CLIENT_ID)")
@@ -90,6 +92,8 @@ func main() {
 		Enabled:              *swiishEnabled,
 		EnabledExplicit:      explicitFlags["swiish"] || hasEnvSwiish || hasEnvLegacySwiish,
 		GatewayAddr:          *swiishGateway,
+		Org:                  *swiishOrg,
+		Domain:               *swiishDomain,
 		NetworkID:            *swiishNetwork,
 		AuthToken:            *swiishToken,
 		AuthCert:             *swiishCert,
@@ -248,8 +252,13 @@ func main() {
 		swiishDone = make(chan struct{})
 		publicURL := server.FormatSwiishPublicURL(swiishCfg)
 		authMode := server.SwiishAuthMode(swiishCfg, *authUser, *authPass)
-		log.Printf("[swiish] exposing Web Remote publicly at %s (gateway=%s, network=%s, auth=%s)",
-			publicURL, swiishCfg.GatewayAddr, swiishCfg.NetworkID, authMode)
+		if swiishCfg.Org != "" {
+			log.Printf("[swiish] exposing Web Remote publicly at %s (gateway=%s, org=%s, network=%s, auth=%s)",
+				publicURL, swiishCfg.GatewayAddr, swiishCfg.Org, swiishCfg.NetworkID, authMode)
+		} else {
+			log.Printf("[swiish] exposing Web Remote publicly at %s (gateway=%s, network=%s, auth=%s)",
+				publicURL, swiishCfg.GatewayAddr, swiishCfg.NetworkID, authMode)
+		}
 		if authMode == "open" {
 			log.Printf("[swiish] WARNING: public portal has no OIDC or Basic Auth configured; consider setting SWIISH_OIDC_ISSUER / SWIISH_AUTHPOLE_* or RAKDAN_AUTH_USER/PASS")
 		}
