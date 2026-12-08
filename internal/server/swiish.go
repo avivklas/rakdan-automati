@@ -25,6 +25,8 @@ type SwiishOptions struct {
 	EnabledExplicit bool
 
 	GatewayAddr        string
+	Org                string
+	Domain             string
 	NetworkID          string
 	AuthToken          string
 	AuthCert           string
@@ -86,12 +88,29 @@ func parseEnvBoolVal(raw string) bool {
 	}
 }
 
+func resolveSwiishDomainSNI(name, domain string) string {
+	dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	pName := strings.TrimSpace(name)
+	if dom == "" || pName == "" {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToLower(pName), "."+dom) {
+		return pName
+	}
+	return pName + "." + dom
+}
+
 // BuildSwiishClientConfig resolves SwiishOptions + SWIISH_* environment variables
 // into a validated swiish.Config. The boolean return reports whether
 // swiish ingress is enabled.
 func BuildSwiishClientConfig(opts SwiishOptions) (swiish.Config, bool, error) {
 	gateway := firstNonEmptyEnv(opts.GatewayAddr, "SWIISH_GATEWAY")
+	org := firstNonEmptyEnv(opts.Org, "SWIISH_ORG")
+	domain := firstNonEmptyEnv(opts.Domain, "SWIISH_DOMAIN")
 	networkID := firstNonEmptyEnv(opts.NetworkID, "SWIISH_NETWORK_ID")
+	if networkID == "" && org != "" {
+		networkID = org
+	}
 	token := firstNonEmptyEnv(opts.AuthToken, "SWIISH_AUTH_TOKEN")
 	cert := firstNonEmptyEnv(opts.AuthCert, "SWIISH_AUTH_CERT")
 	key := firstNonEmptyEnv(opts.AuthKey, "SWIISH_AUTH_KEY")
@@ -133,7 +152,7 @@ func BuildSwiishClientConfig(opts SwiishOptions) (swiish.Config, bool, error) {
 	}
 
 	if networkID == "" {
-		return swiish.Config{}, true, errors.New("swiish: network ID is required (-swiish-network or SWIISH_NETWORK_ID)")
+		return swiish.Config{}, true, errors.New("swiish: organization or network ID is required (-swiish-org / SWIISH_ORG or -swiish-network / SWIISH_NETWORK_ID)")
 	}
 	if name == "" {
 		return swiish.Config{}, true, errors.New("swiish: portal name is required (-swiish-name or SWIISH_PORTAL_NAME)")
@@ -144,6 +163,8 @@ func BuildSwiishClientConfig(opts SwiishOptions) (swiish.Config, bool, error) {
 
 	cfg := swiish.Config{
 		GatewayAddr:        gateway,
+		Org:                org,
+		Domain:             domain,
 		NetworkID:          networkID,
 		AuthToken:          token,
 		AuthCert:           cert,
@@ -154,6 +175,9 @@ func BuildSwiishClientConfig(opts SwiishOptions) (swiish.Config, bool, error) {
 		InsecureSkipVerify: insecure,
 	}
 
+	if sni == "" && domain != "" {
+		sni = resolveSwiishDomainSNI(name, domain)
+	}
 	if tlsEnabled || sni != "" {
 		cfg.PortalTLS = &swiish.PortalTLSConfig{
 			Enabled: tlsEnabled,
@@ -216,15 +240,22 @@ func FormatSwiishPublicURL(cfg swiish.Config) string {
 		host = strings.TrimSpace(cfg.PortalTLS.SNI)
 	}
 	if host == "" {
+		host = resolveSwiishDomainSNI(cfg.Name, cfg.Domain)
+	}
+	if host == "" {
 		name := strings.TrimSpace(cfg.Name)
 		if strings.Contains(name, ".") {
 			host = name
 		} else if name != "" {
+			label := name
+			if org := strings.TrimSpace(cfg.Org); org != "" {
+				label = name + "." + org
+			}
 			if gwHost, _, err := net.SplitHostPort(strings.TrimSpace(cfg.GatewayAddr)); err == nil && gwHost != "" && net.ParseIP(gwHost) == nil {
 				gwHost = strings.TrimPrefix(gwHost, "edge.")
-				host = name + "." + gwHost
+				host = label + "." + gwHost
 			} else {
-				host = name
+				host = label
 			}
 		}
 	}

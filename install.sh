@@ -12,11 +12,14 @@ set -euo pipefail
 #   --demo                    Start automatically in Demo Party Set mode on boot
 #   --tls                     Enable built-in HTTPS (auto-generated self-signed TLS cert on :8443)
 #   --swiish                  Expose Web Remote publicly over HTTPS via swii.sh
-#   --swiish-name NAME        swii.sh portal name (e.g. my-dj -> https://my-dj.swii.sh)
-#   --swiish-network ID       swii.sh overlay network / realm ID
-#   --swiish-token TOKEN      swii.sh swt1. capability token or shared token
+#   --swiish-org ORG          swii.sh organization slug (e.g. acme -> https://my-dj.acme.swii.sh)
+#   --swiish-domain DOMAIN    Verified org custom domain (e.g. acme.com -> https://my-dj.acme.com)
+#   --swiish-name NAME        swii.sh portal name (e.g. my-dj)
+#   --swiish-network ID       swii.sh overlay network / realm ID (defaults to --swiish-org)
+#   --swiish-token TOKEN      swii.sh org-bound swt1. capability token or shared token
 #   --swiish-gateway ADDR     swii.sh gateway address (default: edge.swii.sh:5858)
-#   --swiish-sni HOSTNAME     Custom domain SNI with automatic ACME TLS
+#   --swiish-tls              Enable automatic ACME TLS on swii.sh
+#   --swiish-sni HOSTNAME     Explicit custom domain SNI (overrides --swiish-domain)
 #   --swiish-oidc-issuer URL  OIDC issuer URL to protect the public portal
 #   --swiish-oidc-client-id   OIDC client ID for the public portal
 #   --no-raspotify            Skip automatic Raspotify (Spotify Connect speaker) installation
@@ -31,6 +34,8 @@ DEMO_MODE="${RAKDAN_DEMO:-false}"
 TLS_MODE="${RAKDAN_TLS:-false}"
 SWIISH_MODE="${RAKDAN_SWIISH:-false}"
 SWIISH_GATEWAY_VAL="${SWIISH_GATEWAY:-edge.swii.sh:5858}"
+SWIISH_ORG_VAL="${SWIISH_ORG:-}"
+SWIISH_DOMAIN_VAL="${SWIISH_DOMAIN:-}"
 SWIISH_NETWORK_VAL="${SWIISH_NETWORK_ID:-}"
 SWIISH_TOKEN_VAL="${SWIISH_AUTH_TOKEN:-}"
 SWIISH_NAME_VAL="${SWIISH_PORTAL_NAME:-}"
@@ -70,6 +75,18 @@ while [[ $# -gt 0 ]]; do
       SWIISH_MODE="true"
       shift
       ;;
+    --swiish-org)
+      [[ $# -ge 2 ]] || err "--swiish-org requires an organization slug"
+      SWIISH_MODE="true"
+      SWIISH_ORG_VAL="$2"
+      shift 2
+      ;;
+    --swiish-domain)
+      [[ $# -ge 2 ]] || err "--swiish-domain requires a domain name"
+      SWIISH_MODE="true"
+      SWIISH_DOMAIN_VAL="$2"
+      shift 2
+      ;;
     --swiish-name)
       [[ $# -ge 2 ]] || err "--swiish-name requires a portal name"
       SWIISH_MODE="true"
@@ -93,6 +110,11 @@ while [[ $# -gt 0 ]]; do
       SWIISH_MODE="true"
       SWIISH_GATEWAY_VAL="$2"
       shift 2
+      ;;
+    --swiish-tls)
+      SWIISH_MODE="true"
+      SWIISH_TLS_VAL="true"
+      shift
       ;;
     --swiish-sni)
       [[ $# -ge 2 ]] || err "--swiish-sni requires a hostname"
@@ -142,7 +164,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '4,26p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '4,29p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -295,10 +317,20 @@ EOF
 # Public HTTPS Ingress via swii.sh (runs alongside LAN HTTP/HTTPS server)
 RAKDAN_SWIISH=true
 SWIISH_GATEWAY=${SWIISH_GATEWAY_VAL}
-SWIISH_NETWORK_ID=${SWIISH_NETWORK_VAL}
+SWIISH_ORG=${SWIISH_ORG_VAL}
 SWIISH_AUTH_TOKEN=${SWIISH_TOKEN_VAL}
 SWIISH_PORTAL_NAME=${SWIISH_NAME_VAL}
 EOF
+    if [[ -n "${SWIISH_NETWORK_VAL}" ]]; then
+      cat >> "${ENV_FILE}" <<EOF
+SWIISH_NETWORK_ID=${SWIISH_NETWORK_VAL}
+EOF
+    fi
+    if [[ -n "${SWIISH_DOMAIN_VAL}" ]]; then
+      cat >> "${ENV_FILE}" <<EOF
+SWIISH_DOMAIN=${SWIISH_DOMAIN_VAL}
+EOF
+    fi
     if [[ -n "${SWIISH_SNI_VAL}" || "${SWIISH_TLS_VAL}" == "true" ]]; then
       cat >> "${ENV_FILE}" <<EOF
 SWIISH_PORTAL_TLS_ENABLED=${SWIISH_TLS_VAL}
@@ -317,11 +349,15 @@ EOF
 # Optional: Expose Web Remote publicly over HTTPS via swii.sh (https://swii.sh)
 # RAKDAN_SWIISH=true
 # SWIISH_GATEWAY=edge.swii.sh:5858
-# SWIISH_NETWORK_ID=my-network
+# SWIISH_ORG=my-org
 # SWIISH_AUTH_TOKEN=swt1....
 # SWIISH_PORTAL_NAME=rakdan
-# Optional custom domain + ACME TLS:
+# Optional network ID override (defaults to SWIISH_ORG):
+# SWIISH_NETWORK_ID=my-org
+# Optional verified org custom domain (serves https://<portal>.<domain> without org slug):
+# SWIISH_DOMAIN=example.com
 # SWIISH_PORTAL_TLS_ENABLED=true
+# Optional explicit SNI override:
 # SWIISH_PORTAL_SNI=dj.example.com
 # Optional OIDC / Auth Pole login at the swii.sh gateway:
 # SWIISH_OIDC_ISSUER=https://authpole.swii.sh/organizations/my-org
@@ -575,6 +611,8 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
   SWIISH_ACTIVE="$(grep -E '^RAKDAN_SWIISH=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr '[:upper:]' '[:lower:]' || echo "false")"
   if [[ "${SWIISH_ACTIVE}" == "true" || "${SWIISH_ACTIVE}" == "1" ]]; then
     EFF_SNI="$(grep -E '^SWIISH_PORTAL_SNI=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    EFF_DOMAIN="$(grep -E '^SWIISH_DOMAIN=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    EFF_ORG="$(grep -E '^SWIISH_ORG=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
     EFF_NAME="$(grep -E '^SWIISH_PORTAL_NAME=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
     EFF_GW="$(grep -E '^SWIISH_GATEWAY=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2- || echo "edge.swii.sh:5858")"
     EFF_GW_HOST="${EFF_GW%%:*}"
@@ -582,8 +620,22 @@ if systemctl is-active --quiet "${SERVICE_NAME}"; then
     [[ -n "${EFF_GW_HOST}" ]] || EFF_GW_HOST="swii.sh"
     if [[ -n "${EFF_SNI}" ]]; then
       echo "  Public URL     : https://${EFF_SNI} (via swii.sh)"
+    elif [[ -n "${EFF_DOMAIN}" && -n "${EFF_NAME}" ]]; then
+      EFF_DOMAIN_LC="$(printf '%s' "${EFF_DOMAIN#.}" | tr '[:upper:]' '[:lower:]')"
+      EFF_NAME_LC="$(printf '%s' "${EFF_NAME}" | tr '[:upper:]' '[:lower:]')"
+      if [[ "${EFF_NAME_LC}" == *".${EFF_DOMAIN_LC}" ]]; then
+        echo "  Public URL     : https://${EFF_NAME} (via swii.sh)"
+      else
+        echo "  Public URL     : https://${EFF_NAME}.${EFF_DOMAIN_LC} (via swii.sh)"
+      fi
     elif [[ -n "${EFF_NAME}" ]]; then
-      echo "  Public URL     : https://${EFF_NAME}.${EFF_GW_HOST} (via swii.sh)"
+      if [[ "${EFF_NAME}" == *.* ]]; then
+        echo "  Public URL     : https://${EFF_NAME} (via swii.sh)"
+      elif [[ -n "${EFF_ORG}" ]]; then
+        echo "  Public URL     : https://${EFF_NAME}.${EFF_ORG}.${EFF_GW_HOST} (via swii.sh)"
+      else
+        echo "  Public URL     : https://${EFF_NAME}.${EFF_GW_HOST} (via swii.sh)"
+      fi
     fi
   fi
   echo "  Config File    : ${ENV_FILE}"
