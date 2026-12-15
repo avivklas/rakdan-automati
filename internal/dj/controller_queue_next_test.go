@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+type loadRecord struct {
+	deck     DeckID
+	trackID  string
+	cueStart time.Duration
+	autoPlay bool
+}
+
 type recordingMixer struct {
 	mu         sync.Mutex
 	state      EngineState
@@ -15,6 +22,7 @@ type recordingMixer struct {
 	deckB      DeckSnapshot
 	armedPlan  *MixPlan
 	events     chan EngineEvent
+	loads      []loadRecord
 }
 
 func newRecordingMixer() *recordingMixer {
@@ -41,8 +49,19 @@ func (m *recordingMixer) LoadDeck(id DeckID, meta TrackMetadata, pcm PCMData, cu
 	d := m.deckPtr(id)
 	d.Track = &cp
 	d.Duration = meta.Duration
+	if pcm != nil {
+		d.Position = cueStart
+	} else {
+		d.Position = 0
+	}
 	d.Playing = autoPlay
 	d.Analyzing = false
+	m.loads = append(m.loads, loadRecord{
+		deck:     id,
+		trackID:  meta.ID,
+		cueStart: cueStart,
+		autoPlay: autoPlay,
+	})
 	if autoPlay {
 		m.activeDeck = id
 		m.state = StatePlaying
@@ -626,3 +645,100 @@ func TestControllerSetStrategyLiveRearmsStandby(t *testing.T) {
 		t.Fatalf("expected Mashup BeatSwapProgress in [0.84, 0.94], got %.3f", snap.CurrentPlan.BeatSwapProgress)
 	}
 }
+
+func TestControllerFirstSongPlaysFromStartAcrossStrategies(t *testing.T) {
+	strategies := []struct {
+		strategy          CueStrategy
+		wantStandbyCueIn  time.Duration
+		wantPlanStartLT   time.Duration
+		wantPlanStartExact time.Duration
+	}{
+		{
+			strategy:           StrategyConservative,
+			wantStandbyCueIn:   2 * time.Second,
+			wantPlanStartExact: 2 * time.Second,
+		},
+		{
+			strategy:           StrategyKeepTheBeat,
+			wantStandbyCueIn:   14 * time.Second,
+			wantPlanStartExact: 14 * time.Second,
+		},
+		{
+			strategy:         StrategyMashup,
+			wantStandbyCueIn: 14 * time.Second,
+			wantPlanStartLT:  14 * time.Second,
+		},
+	}
+
+	for _, tc := range strategies {
+		t.Run(string(tc.strategy), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			mixer := newRecordingMixer()
+			ctrl := NewController(mixer, richBeatAnalyzer{}, stubAuth{canList: false})
+			ctrl.SetStrategy(tc.strategy)
+			go ctrl.Run(ctx)
+
+			tracks := []PlaylistTrack{
+				{ID: "first", Title: "Opener", Artist: "A", Duration: 180 * time.Second},
+				{ID: "second", Title: "Followup", Artist: "B", Duration: 180 * time.Second},
+				{ID: "third", Title: "Third", Artist: "C", Duration: 180 * time.Second},
+			}
+
+			if err := ctrl.SendCommand(ctx, Command{
+				Type:         CmdLoadPlaylist,
+				PlaylistName: "Opener Start Set",
+				PlaylistURI:  "demo:party",
+				Tracks:       tracks,
+				Mode:         ModeSequential,
+				Strategy:     tc.strategy,
+			}); err != nil {
+				t.Fatalf("CmdLoadPlaylist failed: %v", err)
+			}
+
+			snap := waitSnapshot(t, ctrl, func(s TelemetrySnapshot) bool {
+				return s.DeckA.Track != nil && s.DeckA.Track.ID == "first" &&
+					s.DeckB.Track != nil && s.DeckB.Track.ID == "second" &&
+					s.CurrentPlan != nil
+			})
+
+			// Very first song in the playlist must start at 0:00, not at OptimalCueIn / BeatCueIn.
+			if snap.DeckA.Position != 0 {
+				t.Fatalf("expected opener DeckA.Position=0, got %v", snap.DeckA.Position)
+			}
+			// Standby track still cues at the strategy's mix cue.
+			if snap.DeckB.Position != tc.wantStandbyCueIn {
+				t.Fatalf("expected standby DeckB.Position=%v, got %v", tc.wantStandbyCueIn, snap.DeckB.Position)
+			}
+			if tc.wantPlanStartExact > 0 && snap.CurrentPlan.IncomingStart != tc.wantPlanStartExact {
+				t.Fatalf("expected MixPlan.IncomingStart=%v, got %v", tc.wantPlanStartExact, snap.CurrentPlan.IncomingStart)
+			}
+			if tc.wantPlanStartLT > 0 && snap.CurrentPlan.IncomingStart >= tc.wantPlanStartLT {
+				t.Fatalf("expected MixPlan.IncomingStart < %v, got %v", tc.wantPlanStartLT, snap.CurrentPlan.IncomingStart)
+			}
+
+			// Mid-playlist jump via CmdPlayTrack must still use the strategy's mix cue (not 0).
+			if err := ctrl.SendCommand(ctx, Command{Type: CmdPlayTrack, TrackIndex: 2}); err != nil {
+				t.Fatalf("CmdPlayTrack(2) failed: %v", err)
+			}
+			snap = waitSnapshot(t, ctrl, func(s TelemetrySnapshot) bool {
+				return s.DeckA.Track != nil && s.DeckA.Track.ID == "third" && s.DeckA.Playing
+			})
+			if snap.DeckA.Position != tc.wantStandbyCueIn {
+				t.Fatalf("expected mid-playlist track to cue at %v, got %v", tc.wantStandbyCueIn, snap.DeckA.Position)
+			}
+
+			mixer.mu.Lock()
+			loads := append([]loadRecord(nil), mixer.loads...)
+			mixer.mu.Unlock()
+			if len(loads) < 2 {
+				t.Fatalf("expected at least 2 LoadDeck calls, got %d", len(loads))
+			}
+			if loads[0].trackID != "first" || loads[0].cueStart != 0 || !loads[0].autoPlay {
+				t.Fatalf("expected first LoadDeck call for opener with cueStart=0 autoPlay=true, got %+v", loads[0])
+			}
+		})
+	}
+}
+
