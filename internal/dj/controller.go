@@ -1236,8 +1236,9 @@ func (c *Controller) handleAnalysisResult(res AnalyzedTrack) {
 	c.queue[idx].Duration = res.Meta.Duration
 	c.queue[idx].Analyzed = true
 
-	// Case 1: Initial opener track (or post-stop auto-start) goes straight onto active deck.
+	// Case 1: Initial opener track (or post-stop/mid-set auto-start) goes straight onto active deck.
 	if c.activeMeta == nil || c.pendingAuto {
+		isOpener := c.activeMeta == nil
 		c.pendingAuto = false
 		c.activeDeck = targetDeck
 		c.activeIdx = idx
@@ -1245,12 +1246,22 @@ func (c *Controller) handleAnalysisResult(res AnalyzedTrack) {
 		c.activeMeta = &mCopy
 		c.queue[idx].Played = true
 
-		cueIn := res.Meta.CueInForStrategy(c.strategy)
+		cueIn := time.Duration(0)
+		if !isOpener {
+			cueIn = res.Meta.CueInForStrategy(c.strategy)
+		}
 		c.mixer.LoadDeck(targetDeck, res.Meta, res.PCM, cueIn, true)
-		c.statusMessage = fmt.Sprintf(
-			"Deck %s live: %s (%.1f BPM, %s) — Cue-In %s (%s)",
-			targetDeck, res.Meta.Title, res.Meta.BPM, res.Meta.Key, cueIn.Round(time.Second), strategyShortName(c.strategy),
-		)
+		if isOpener {
+			c.statusMessage = fmt.Sprintf(
+				"Deck %s live: %s (%.1f BPM, %s) — Playing from start (%s)",
+				targetDeck, res.Meta.Title, res.Meta.BPM, res.Meta.Key, strategyShortName(c.strategy),
+			)
+		} else {
+			c.statusMessage = fmt.Sprintf(
+				"Deck %s live: %s (%.1f BPM, %s) — Cue-In %s (%s)",
+				targetDeck, res.Meta.Title, res.Meta.BPM, res.Meta.Key, cueIn.Round(time.Second), strategyShortName(c.strategy),
+			)
+		}
 
 		// Immediately pre-fetch & analyze the next track for the standby deck!
 		c.scheduleNextStandby()
