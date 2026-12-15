@@ -16,7 +16,9 @@ set -euo pipefail
 #   --swiish-domain DOMAIN    Verified org custom domain (e.g. acme.com -> https://my-dj.acme.com)
 #   --swiish-name NAME        swii.sh portal name (e.g. my-dj)
 #   --swiish-network ID       swii.sh overlay network / realm ID (defaults to --swiish-org)
-#   --swiish-token TOKEN      swii.sh org-bound swt1. capability token or shared token
+#   --swiish-app-key KEY      swii.sh revocable swk1. app key (recommended)
+#   --swiish-token TOKEN      swii.sh swk1. app key or swt1. capability token
+#   --swiish-token-url URL    swii.sh token exchange URL override (optional)
 #   --swiish-gateway ADDR     swii.sh gateway address (default: edge.swii.sh:5858)
 #   --swiish-tls              Enable automatic ACME TLS on swii.sh
 #   --swiish-sni HOSTNAME     Explicit custom domain SNI (overrides --swiish-domain)
@@ -37,7 +39,9 @@ SWIISH_GATEWAY_VAL="${SWIISH_GATEWAY:-edge.swii.sh:5858}"
 SWIISH_ORG_VAL="${SWIISH_ORG:-}"
 SWIISH_DOMAIN_VAL="${SWIISH_DOMAIN:-}"
 SWIISH_NETWORK_VAL="${SWIISH_NETWORK_ID:-}"
+SWIISH_APP_KEY_VAL="${SWIISH_APP_KEY:-}"
 SWIISH_TOKEN_VAL="${SWIISH_AUTH_TOKEN:-}"
+SWIISH_TOKEN_URL_VAL="${SWIISH_TOKEN_URL:-}"
 SWIISH_NAME_VAL="${SWIISH_PORTAL_NAME:-}"
 SWIISH_SNI_VAL="${SWIISH_PORTAL_SNI:-}"
 SWIISH_TLS_VAL="${SWIISH_PORTAL_TLS_ENABLED:-false}"
@@ -99,10 +103,22 @@ while [[ $# -gt 0 ]]; do
       SWIISH_NETWORK_VAL="$2"
       shift 2
       ;;
+    --swiish-app-key)
+      [[ $# -ge 2 ]] || err "--swiish-app-key requires an app key (swk1....)"
+      SWIISH_MODE="true"
+      SWIISH_APP_KEY_VAL="$2"
+      shift 2
+      ;;
     --swiish-token)
       [[ $# -ge 2 ]] || err "--swiish-token requires a token"
       SWIISH_MODE="true"
       SWIISH_TOKEN_VAL="$2"
+      shift 2
+      ;;
+    --swiish-token-url)
+      [[ $# -ge 2 ]] || err "--swiish-token-url requires a URL"
+      SWIISH_MODE="true"
+      SWIISH_TOKEN_URL_VAL="$2"
       shift 2
       ;;
     --swiish-gateway)
@@ -312,15 +328,33 @@ RAKDAN_TLS_KEY=${DATA_DIR}/tls.key
 # RAKDAN_SYNTH_FALLBACK=false
 EOF
   if [[ "${SWIISH_MODE}" == "true" ]]; then
+    if [[ -z "${SWIISH_APP_KEY_VAL}" && "${SWIISH_TOKEN_VAL}" == swk1.* ]]; then
+      SWIISH_APP_KEY_VAL="${SWIISH_TOKEN_VAL}"
+      SWIISH_TOKEN_VAL=""
+    fi
     cat >> "${ENV_FILE}" <<EOF
 
 # Public HTTPS Ingress via swii.sh (runs alongside LAN HTTP/HTTPS server)
 RAKDAN_SWIISH=true
 SWIISH_GATEWAY=${SWIISH_GATEWAY_VAL}
 SWIISH_ORG=${SWIISH_ORG_VAL}
-SWIISH_AUTH_TOKEN=${SWIISH_TOKEN_VAL}
 SWIISH_PORTAL_NAME=${SWIISH_NAME_VAL}
 EOF
+    if [[ -n "${SWIISH_APP_KEY_VAL}" || -z "${SWIISH_TOKEN_VAL}" ]]; then
+      cat >> "${ENV_FILE}" <<EOF
+SWIISH_APP_KEY=${SWIISH_APP_KEY_VAL}
+EOF
+    fi
+    if [[ -n "${SWIISH_TOKEN_VAL}" ]]; then
+      cat >> "${ENV_FILE}" <<EOF
+SWIISH_AUTH_TOKEN=${SWIISH_TOKEN_VAL}
+EOF
+    fi
+    if [[ -n "${SWIISH_TOKEN_URL_VAL}" ]]; then
+      cat >> "${ENV_FILE}" <<EOF
+SWIISH_TOKEN_URL=${SWIISH_TOKEN_URL_VAL}
+EOF
+    fi
     if [[ -n "${SWIISH_NETWORK_VAL}" ]]; then
       cat >> "${ENV_FILE}" <<EOF
 SWIISH_NETWORK_ID=${SWIISH_NETWORK_VAL}
@@ -350,8 +384,10 @@ EOF
 # RAKDAN_SWIISH=true
 # SWIISH_GATEWAY=edge.swii.sh:5858
 # SWIISH_ORG=my-org
-# SWIISH_AUTH_TOKEN=swt1....
+# SWIISH_APP_KEY=swk1....
 # SWIISH_PORTAL_NAME=rakdan
+# Optional token exchange URL override (defaults to https://console.swii.sh/auth/token):
+# SWIISH_TOKEN_URL=https://console.swii.sh/auth/token
 # Optional network ID override (defaults to SWIISH_ORG):
 # SWIISH_NETWORK_ID=my-org
 # Optional verified org custom domain (serves https://<portal>.<domain> without org slug):

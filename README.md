@@ -80,7 +80,7 @@ Rakdan Automati integrates directly with the [swii.sh](https://swii.sh) Go SDK (
 export RAKDAN_SWIISH=true
 export SWIISH_GATEWAY=edge.swii.sh:5858     # default when RAKDAN_SWIISH=true
 export SWIISH_ORG=my-org                   # serves https://rakdan.my-org.swii.sh
-export SWIISH_AUTH_TOKEN=swt1....          # org-bound swt1. capability token
+export SWIISH_APP_KEY=swk1....             # revocable swk1. app key (exchanged for short-lived swt1. tokens)
 export SWIISH_PORTAL_NAME=rakdan
 
 # Optional: protect the public portal with OIDC (or Auth Pole) at the swii.sh gateway
@@ -97,9 +97,10 @@ curl -fsSL https://raw.githubusercontent.com/avivklas/rakdan-automati/main/insta
   --swiish \
   --swiish-org my-org \
   --swiish-name rakdan \
-  --swiish-token swt1....
+  --swiish-app-key swk1....
 ```
 
+- **App Keys (`swk1.`) & Token Exchange**: Set `SWIISH_APP_KEY=swk1....` (`-swiish-app-key` / `--swiish-app-key`). The SDK automatically exchanges the revocable `swk1.` app key at `POST /auth/token` (override with `SWIISH_TOKEN_URL` / `-swiish-token-url`) for short-lived `swt1.` session tokens on connect and reconnect. Passing a `swk1.` key in `SWIISH_AUTH_TOKEN` (`-swiish-token` / `--swiish-token`) is also auto-promoted to `AppKey`. OIDC workload tokens (`SWIISH_OIDC_TOKEN`, `SWIISH_OIDC_TOKEN_FILE`) and mTLS client certs (`SWIISH_AUTH_CERT` / `SWIISH_AUTH_KEY`) are also supported.
 - **Organizations & Network ID**: `SWIISH_ORG` (`-swiish-org` / `--swiish-org`) scopes your portal to a multitenant organization (`https://<portal>.<org>.swii.sh`) and acts as the default for `SWIISH_NETWORK_ID` when `SWIISH_NETWORK_ID` is unset.
 - **Authentication**: When `SWIISH_OIDC_ISSUER` (or `SWIISH_AUTHPOLE_*`) is configured, the `swii.sh` gateway enforces OIDC login and Rakdan Automati verifies the signed `swiish.RequestIdentity(r)` proof on every request without double-prompting for HTTP Basic Auth. When OIDC is not configured, the public listener falls back to `RAKDAN_AUTH_USER` / `RAKDAN_AUTH_PASS` Basic Auth if set.
 - **Custom Domains**: Set `SWIISH_DOMAIN=example.com` (or `-swiish-domain example.com` / `--swiish-domain example.com`) to expose `https://<portal>.<domain>` (without the org slug, deriving `SNI` automatically), or set explicit `SWIISH_PORTAL_SNI=dj.example.com` (`-swiish-sni` / `--swiish-sni`). Add `SWIISH_PORTAL_TLS_ENABLED=true` (`-swiish-tls` / `--swiish-tls`) for automatic ACME TLS.
