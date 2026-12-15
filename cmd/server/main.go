@@ -47,7 +47,11 @@ func main() {
 		swiishOrg           = flag.String("swiish-org", "", "swii.sh multitenant organization slug, e.g. 'acme' for <name>.acme.swii.sh (env: SWIISH_ORG)")
 		swiishDomain        = flag.String("swiish-domain", "", "swii.sh verified organization custom domain, e.g. 'acme.com' for <name>.acme.com (env: SWIISH_DOMAIN)")
 		swiishNetwork       = flag.String("swiish-network", "", "swii.sh overlay network / organization realm ID (env: SWIISH_NETWORK_ID, defaults to SWIISH_ORG)")
-		swiishToken         = flag.String("swiish-token", "", "swii.sh shared or org-bound swt1. capability token (env: SWIISH_AUTH_TOKEN)")
+		swiishAppKey        = flag.String("swiish-app-key", "", "swii.sh revocable swk1. app key exchanged automatically for short-lived swt1. tokens (env: SWIISH_APP_KEY)")
+		swiishToken         = flag.String("swiish-token", "", "swii.sh swk1. app key or legacy/short-lived swt1. capability token (env: SWIISH_AUTH_TOKEN)")
+		swiishTokenURL      = flag.String("swiish-token-url", "", "swii.sh token exchange URL override for swk1. / OIDC workload auth (env: SWIISH_TOKEN_URL)")
+		swiishOIDCToken     = flag.String("swiish-oidc-token", "", "OIDC workload JWT for swii.sh token exchange (env: SWIISH_OIDC_TOKEN)")
+		swiishOIDCTokenFile = flag.String("swiish-oidc-token-file", "", "Path to rotating OIDC workload JWT file for swii.sh token exchange (env: SWIISH_OIDC_TOKEN_FILE)")
 		swiishCert          = flag.String("swiish-cert", "", "swii.sh client mTLS certificate path (env: SWIISH_AUTH_CERT)")
 		swiishKey           = flag.String("swiish-key", "", "swii.sh client mTLS private key path (env: SWIISH_AUTH_KEY)")
 		swiishCA            = flag.String("swiish-ca", "", "swii.sh CA certificate bundle path (env: SWIISH_AUTH_CA)")
@@ -95,7 +99,11 @@ func main() {
 		Org:                  *swiishOrg,
 		Domain:               *swiishDomain,
 		NetworkID:            *swiishNetwork,
+		AppKey:               *swiishAppKey,
 		AuthToken:            *swiishToken,
+		OIDCToken:            *swiishOIDCToken,
+		OIDCTokenFile:        *swiishOIDCTokenFile,
+		TokenURL:             *swiishTokenURL,
 		AuthCert:             *swiishCert,
 		AuthKey:              *swiishKey,
 		AuthCA:               *swiishCA,

@@ -23,7 +23,9 @@ func clearSwiishEnv(t *testing.T) {
 	for _, k := range []string{
 		"RAKDAN_SWIISH", "AUTODJ_SWIISH",
 		"SWIISH_GATEWAY", "SWIISH_ORG", "SWIISH_DOMAIN",
-		"SWIISH_NETWORK_ID", "SWIISH_AUTH_TOKEN",
+		"SWIISH_NETWORK_ID", "SWIISH_APP_KEY", "SWIISH_AUTH_TOKEN",
+		"SWIISH_OIDC_TOKEN", "SWIISH_OIDC_TOKEN_FILE",
+		"SWIISH_TOKEN_URL", "SWIISH_CONSOLE_URL",
 		"SWIISH_AUTH_CERT", "SWIISH_AUTH_KEY", "SWIISH_AUTH_CA",
 		"SWIISH_SCHEME", "SWIISH_PORTAL_NAME",
 		"SWIISH_PORTAL_TLS_ENABLED", "SWIISH_PORTAL_SNI",
@@ -47,10 +49,10 @@ func TestBuildSwiishClientConfigDisabledAndAutoEnable(t *testing.T) {
 		t.Fatalf("expected disabled with nil err, got enabled=%v err=%v", enabled, err)
 	}
 
-	// Auto-enabled when portal name + token + org are set in SWIISH_* env vars.
+	// Auto-enabled when portal name + swk1. app key + org are set in SWIISH_* env vars.
 	t.Setenv("SWIISH_ORG", "acme")
 	t.Setenv("SWIISH_PORTAL_NAME", "my-dj")
-	t.Setenv("SWIISH_AUTH_TOKEN", "swt1.secret")
+	t.Setenv("SWIISH_APP_KEY", "swk1.secret")
 
 	cfg, enabled, err := BuildSwiishClientConfig(SwiishOptions{})
 	if err != nil || !enabled {
@@ -58,6 +60,12 @@ func TestBuildSwiishClientConfigDisabledAndAutoEnable(t *testing.T) {
 	}
 	if cfg.GatewayAddr != DefaultSwiishGateway || cfg.Scheme != "http" || cfg.Name != "my-dj" || cfg.Org != "acme" || cfg.NetworkID != "acme" {
 		t.Fatalf("unexpected resolved config: %+v", cfg)
+	}
+	if cfg.AppKey != "swk1.secret" || cfg.AuthToken != "" {
+		t.Fatalf("expected AppKey=swk1.secret and empty AuthToken, got AppKey=%q AuthToken=%q", cfg.AppKey, cfg.AuthToken)
+	}
+	if got := swiish.ResolveTokenURL(cfg.TokenURL, cfg.GatewayAddr); got != "https://console.swii.sh/auth/token" {
+		t.Fatalf("expected default token exchange URL https://console.swii.sh/auth/token, got %q", got)
 	}
 
 	// Explicit SWIISH_NETWORK_ID overrides Org fallback while preserving Org.
@@ -74,6 +82,56 @@ func TestBuildSwiishClientConfigDisabledAndAutoEnable(t *testing.T) {
 	_, enabled, err = BuildSwiishClientConfig(SwiishOptions{Enabled: false, EnabledExplicit: true})
 	if err != nil || enabled {
 		t.Fatalf("expected explicit disable to override env, got enabled=%v err=%v", enabled, err)
+	}
+}
+
+func TestBuildSwiishClientConfigAppKeyPromotionAndWorkloadAuth(t *testing.T) {
+	clearSwiishEnv(t)
+
+	// Passing swk1. in SWIISH_AUTH_TOKEN auto-promotes to AppKey.
+	t.Setenv("SWIISH_ORG", "acme")
+	t.Setenv("SWIISH_PORTAL_NAME", "my-dj")
+	t.Setenv("SWIISH_AUTH_TOKEN", "swk1.legacy-env")
+	t.Setenv("SWIISH_TOKEN_URL", "https://console.example.com/auth/token")
+
+	cfg, enabled, err := BuildSwiishClientConfig(SwiishOptions{})
+	if err != nil || !enabled {
+		t.Fatalf("expected auto-enabled via swk1. in SWIISH_AUTH_TOKEN, got enabled=%v err=%v", enabled, err)
+	}
+	if cfg.AppKey != "swk1.legacy-env" || cfg.AuthToken != "" {
+		t.Fatalf("expected swk1. promoted to AppKey, got AppKey=%q AuthToken=%q", cfg.AppKey, cfg.AuthToken)
+	}
+	if cfg.TokenURL != "https://console.example.com/auth/token" {
+		t.Fatalf("expected TokenURL override, got %q", cfg.TokenURL)
+	}
+
+	// Explicit AppKey option overrides env and discards any swk1. in AuthToken.
+	cfg, enabled, err = BuildSwiishClientConfig(SwiishOptions{
+		Org:       "acme",
+		Name:      "my-dj",
+		AppKey:    "swk1.explicit",
+		AuthToken: "swk1.ignored",
+		TokenURL:  "https://override.local/auth/token",
+	})
+	if err != nil || !enabled {
+		t.Fatalf("unexpected error: enabled=%v err=%v", enabled, err)
+	}
+	if cfg.AppKey != "swk1.explicit" || cfg.AuthToken != "" || cfg.TokenURL != "https://override.local/auth/token" {
+		t.Fatalf("unexpected explicit AppKey config: %+v", cfg)
+	}
+
+	// OIDC workload token file also satisfies credentials check.
+	clearSwiishEnv(t)
+	t.Setenv("SWIISH_ORG", "acme")
+	t.Setenv("SWIISH_PORTAL_NAME", "my-dj")
+	t.Setenv("SWIISH_OIDC_TOKEN_FILE", "/var/run/secrets/token")
+
+	cfg, enabled, err = BuildSwiishClientConfig(SwiishOptions{})
+	if err != nil || !enabled {
+		t.Fatalf("expected auto-enabled via OIDC token file, got enabled=%v err=%v", enabled, err)
+	}
+	if cfg.OIDCTokenFile != "/var/run/secrets/token" {
+		t.Fatalf("expected OIDCTokenFile=/var/run/secrets/token, got %q", cfg.OIDCTokenFile)
 	}
 }
 

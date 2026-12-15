@@ -28,7 +28,11 @@ type SwiishOptions struct {
 	Org                string
 	Domain             string
 	NetworkID          string
+	AppKey             string
 	AuthToken          string
+	OIDCToken          string
+	OIDCTokenFile      string
+	TokenURL           string
 	AuthCert           string
 	AuthKey            string
 	AuthCA             string
@@ -111,7 +115,17 @@ func BuildSwiishClientConfig(opts SwiishOptions) (swiish.Config, bool, error) {
 	if networkID == "" && org != "" {
 		networkID = org
 	}
+	appKey := firstNonEmptyEnv(opts.AppKey, "SWIISH_APP_KEY")
 	token := firstNonEmptyEnv(opts.AuthToken, "SWIISH_AUTH_TOKEN")
+	if strings.HasPrefix(token, "swk1.") {
+		if appKey == "" {
+			appKey = token
+		}
+		token = ""
+	}
+	oidcToken := firstNonEmptyEnv(opts.OIDCToken, "SWIISH_OIDC_TOKEN")
+	oidcTokenFile := firstNonEmptyEnv(opts.OIDCTokenFile, "SWIISH_OIDC_TOKEN_FILE")
+	tokenURL := firstNonEmptyEnv(opts.TokenURL, "SWIISH_TOKEN_URL")
 	cert := firstNonEmptyEnv(opts.AuthCert, "SWIISH_AUTH_CERT")
 	key := firstNonEmptyEnv(opts.AuthKey, "SWIISH_AUTH_KEY")
 	ca := firstNonEmptyEnv(opts.AuthCA, "SWIISH_AUTH_CA")
@@ -129,7 +143,7 @@ func BuildSwiishClientConfig(opts SwiishOptions) (swiish.Config, bool, error) {
 		insecure = parseEnvBoolVal(os.Getenv("SWIISH_INSECURE_SKIP_VERIFY"))
 	}
 
-	hasCreds := token != "" || (cert != "" && key != "")
+	hasCreds := appKey != "" || token != "" || oidcToken != "" || oidcTokenFile != "" || (cert != "" && key != "")
 	enabled := opts.Enabled
 	if opts.EnabledExplicit {
 		if !opts.Enabled {
@@ -158,7 +172,7 @@ func BuildSwiishClientConfig(opts SwiishOptions) (swiish.Config, bool, error) {
 		return swiish.Config{}, true, errors.New("swiish: portal name is required (-swiish-name or SWIISH_PORTAL_NAME)")
 	}
 	if !hasCreds {
-		return swiish.Config{}, true, errors.New("swiish: auth token (-swiish-token / SWIISH_AUTH_TOKEN) or mTLS cert/key (-swiish-cert & -swiish-key) is required")
+		return swiish.Config{}, true, errors.New("swiish: app key (-swiish-app-key / SWIISH_APP_KEY), auth token (-swiish-token / SWIISH_AUTH_TOKEN), OIDC workload token, or mTLS cert/key (-swiish-cert & -swiish-key) is required")
 	}
 
 	cfg := swiish.Config{
@@ -166,7 +180,11 @@ func BuildSwiishClientConfig(opts SwiishOptions) (swiish.Config, bool, error) {
 		Org:                org,
 		Domain:             domain,
 		NetworkID:          networkID,
+		AppKey:             appKey,
 		AuthToken:          token,
+		OIDCToken:          oidcToken,
+		OIDCTokenFile:      oidcTokenFile,
+		TokenURL:           tokenURL,
 		AuthCert:           cert,
 		AuthKey:            key,
 		AuthCA:             ca,
