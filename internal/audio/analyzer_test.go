@@ -965,3 +965,341 @@ func TestAudioMixerMashupBeatExactDropUnderRateLimit(t *testing.T) {
 			posAtSwap, inBeatCueIn, diff)
 	}
 }
+
+func TestAnalyzerBarDownbeatBeatGridAndVocalVsPercussionElements(t *testing.T) {
+	// Synthesize a 36-second 120 BPM (0.5s/beat, 2.0s/bar) track whose Bar 1 Beat 1 starts at an
+	// intentional 0.75s offset (so beat index 0 is NOT Bar 1 Beat 1 — BeatGrid[1] at 0.75s IS!).
+	//   0.75..18.75s: 4-on-the-floor kick + loud broadband snare/clap on Beats 2 & 4 + 8th hi-hats + 1-bar bass chord shifts, ZERO vocals!
+	//   18.75..32.75s: Same 4/4 drum groove + prominent center-panned tonal sung vocal lead!
+	//   32.75..36.0s: Quiet outro.
+	const (
+		bpm      = 120.0
+		beatSec  = 60.0 / bpm // 0.50s
+		barStart = 0.75       // Intentional off-zero Bar 1 Beat 1 anchor!
+		totalSec = 36.0
+	)
+	sr := DefaultSampleRate
+	frames := int(totalSec * float64(sr))
+	buf := NewBuffer(sr, 2, frames)
+
+	var rng uint32 = 0xCAFEBABE
+	nextNoise := func() float64 {
+		rng ^= rng << 13
+		rng ^= rng >> 17
+		rng ^= rng << 5
+		return (float64(rng)/float64(math.MaxUint32))*2.0 - 1.0
+	}
+
+	barRoots := [4]float64{110.0, 87.31, 130.81, 98.0} // Am - F - C - G chord root change every 4 beats (on Beat 1!)
+	vocPartials := [6]float64{440.0, 880.0, 1320.0, 1760.0, 2200.0, 2640.0}
+
+	for i := 0; i < frames; i++ {
+		tSec := float64(i) / float64(sr)
+		if tSec < barStart || tSec >= 32.75 {
+			continue
+		}
+		relBeat := (tSec - barStart) / beatSec
+		bIdx := int(math.Floor(relBeat))
+		bFrac := relBeat - float64(bIdx)
+		tInBeat := bFrac * beatSec
+		beatInBar := bIdx % 4
+		barIdx := bIdx / 4
+
+		// Kick on every beat (slightly punchier on Beat 1).
+		var kick float64
+		if tInBeat < 0.16 {
+			accent := 0.75
+			if beatInBar == 0 {
+				accent = 0.92
+			}
+			phase := 2.0 * math.Pi * (48.0*tInBeat + (110.0/38.0)*(1.0-math.Exp(-38.0*tInBeat)))
+			kick = math.Sin(phase) * math.Exp(-tInBeat*22.0) * accent
+		}
+
+		// Loud broadband percussive snare/clap on Beats 2 & 4 (must NOT be misclassified as vocals!).
+		var snare float64
+		if (beatInBar == 1 || beatInBar == 3) && tInBeat < 0.045 {
+			snare = nextNoise() * math.Exp(-tInBeat*58.0) * 0.65
+		}
+
+		// Crisp off-beat 8th hi-hat.
+		var hat float64
+		if bFrac >= 0.5 {
+			tHat := (bFrac - 0.5) * beatSec
+			if tHat < 0.05 {
+				hat = nextNoise() * math.Exp(-tHat*65.0) * 0.22
+			}
+		}
+
+		// Chord root changes strictly on Beat 1 of each 4-beat bar.
+		rootHz := barRoots[barIdx%4]
+		bass := math.Sin(2.0*math.Pi*rootHz*tSec) * math.Min(1.0, tInBeat/0.08) * 0.28
+
+		// Tonal harmonic vocal lead ONLY in [18.75s .. 32.75s].
+		var vocal float64
+		if tSec >= 18.75 {
+			vib := 0.45 * math.Sin(2.0*math.Pi*5.2*tSec)
+			for pIdx, pf := range vocPartials {
+				vocal += math.Sin(2.0*math.Pi*pf*tSec+vib) * (0.34 / float64(pIdx+1))
+			}
+		}
+
+		sL := float32(TransparentSoftClip((kick + bass + snare + hat*0.85 + vocal) * 0.62))
+		sR := float32(TransparentSoftClip((kick + bass + snare + hat*1.05 + vocal) * 0.62))
+		buf.Samples[i*2] = sL
+		buf.Samples[i*2+1] = sR
+	}
+
+	analyzer := NewAnalyzer()
+	meta := analyzer.Analyze(dj.PlaylistTrack{ID: "bar-elem-test", Title: "Bar & Elements"}, buf)
+
+	if math.Abs(meta.BPM-120.0) > 0.6 {
+		t.Fatalf("expected high-precision BPM ~120.0, got %.2f", meta.BPM)
+	}
+	if len(meta.BeatGrid) < 50 {
+		t.Fatalf("expected tracked BeatGrid with >=50 beats, got %d", len(meta.BeatGrid))
+	}
+
+	// Verify 4/4 Bar Downbeat ("The One") aligns with our true bar boundaries (0.75s + 2.0s*m), NOT Beats 2/3/4!
+	// Check at t = 12.75s (exact Bar 7 Beat 1).
+	_, beatPhase, beatInBar, _ := meta.BeatAndBarPhaseAt(12750 * time.Millisecond)
+	barTimeErr := math.Min(beatPhase, 1.0-beatPhase) * 0.5
+	if beatInBar != 0 || barTimeErr > 0.045 {
+		t.Errorf("4/4 bar downbeat misaligned at true Bar 7 Beat 1 (12.75s): got beatInBar=%d beatPhase=%.3f (BarOffset=%v DownbeatIndex=%d)",
+			beatInBar, beatPhase, meta.BarOffset, meta.DownbeatIndex)
+	}
+
+	// Verify element separation: drum+snare section [10..17s] must have LOW VocalCurve & HIGH RhythmCurve,
+	// whereas vocal+drum section [20..31s] must have HIGH VocalCurve & HIGH RhythmCurve!
+	sampleAvg := func(curve []float64, startSec, endSec float64) float64 {
+		var sum float64
+		const k = 10
+		for i := 0; i < k; i++ {
+			ts := startSec + (float64(i)+0.5)/float64(k)*(endSec-startSec)
+			idx := int(math.Round((ts / totalSec) * float64(len(curve)-1)))
+			if idx < 0 {
+				idx = 0
+			} else if idx >= len(curve) {
+				idx = len(curve) - 1
+			}
+			sum += curve[idx]
+		}
+		return sum / float64(k)
+	}
+
+	drumVoc := sampleAvg(meta.VocalCurve, 10.0, 17.0)
+	sungVoc := sampleAvg(meta.VocalCurve, 20.0, 31.0)
+	drumRhy := sampleAvg(meta.RhythmCurve, 10.0, 17.0)
+	sungRhy := sampleAvg(meta.RhythmCurve, 20.0, 31.0)
+
+	if drumVoc > 0.30 {
+		t.Errorf("expected low VocalCurve during pure drum/snare break [10..17s], got %.3f", drumVoc)
+	}
+	if sungVoc < 0.55 {
+		t.Errorf("expected high VocalCurve during sung vocal section [20..31s], got %.3f", sungVoc)
+	}
+	if drumRhy < 0.45 || sungRhy < 0.45 {
+		t.Errorf("expected strong RhythmCurve across both drum sections, got drumRhy=%.3f sungRhy=%.3f", drumRhy, sungRhy)
+	}
+}
+
+func TestPartyDSPFilterDubEchoLimiterAutoGainAndPunchyMix(t *testing.T) {
+	// 1. TransparentSoftClip must be 100% bit-transparent below ±0.88 and brickwall-safe at ±1.0.
+	for _, x := range []float64{-0.85, -0.50, -0.12, 0.0, 0.35, 0.87} {
+		if got := TransparentSoftClip(x); math.Abs(got-x) > 1e-12 {
+			t.Fatalf("TransparentSoftClip(%.2f) distorted below knee: got %.9f", x, got)
+		}
+	}
+	if got := TransparentSoftClip(2.5); got > 1.0 || got < 0.98 {
+		t.Fatalf("TransparentSoftClip(2.5) expected smooth ceiling in [0.98, 1.0], got %.5f", got)
+	}
+
+	// 2. StereoDJFilter unity at pos=0, sub-bass cut in HPF (pos=+0.75), treble cut in LPF (pos=-0.75).
+	measureFilterGain := func(freqHz, pos float64) float64 {
+		flt := NewStereoDJFilter(DefaultSampleRate)
+		var sumSqIn, sumSqOut float64
+		const n = 4096
+		for i := 0; i < n; i++ {
+			s := float32(math.Sin(2.0 * math.Pi * freqHz * float64(i) / DefaultSampleRate))
+			oL, _ := flt.Process(s, s, pos)
+			if i >= n/2 {
+				sumSqIn += float64(s * s)
+				sumSqOut += float64(oL * oL)
+			}
+		}
+		return math.Sqrt(sumSqOut / sumSqIn)
+	}
+	if g := measureFilterGain(440.0, 0.0); math.Abs(g-1.0) > 1e-5 {
+		t.Errorf("expected flat unity gain (1.0) when DJ filter pos=0, got %.5f", g)
+	}
+	if gLowHPF, gHighHPF := measureFilterGain(65.0, 0.75), measureFilterGain(2800.0, 0.75); gLowHPF > 0.30 || gHighHPF < 0.85 {
+		t.Errorf("expected HPF(0.75) to cut 65Hz (%.3f) while passing 2.8kHz (%.3f)", gLowHPF, gHighHPF)
+	}
+	if gLowLPF, gHighLPF := measureFilterGain(110.0, -0.75), measureFilterGain(7000.0, -0.75); gHighLPF > 0.25 || gLowLPF < 0.85 {
+		t.Errorf("expected LPF(-0.75) to cut 7kHz (%.3f) while passing 110Hz (%.3f)", gHighLPF, gLowLPF)
+	}
+
+	// 3. StereoDubEcho produces tempo-synced repeats that ring out naturally after send drops to 0.
+	echo := NewStereoDubEcho(DefaultSampleRate)
+	// Feed a 50ms 880Hz ping with send=0.8 at 120 BPM (1/2 beat = 0.25s = 11025 samples).
+	pingFrames := DefaultSampleRate / 20
+	for i := 0; i < pingFrames; i++ {
+		s := float32(0.8 * math.Sin(2.0*math.Pi*880.0*float64(i)/DefaultSampleRate))
+		echo.Process(s, s, 0.8, 120.0)
+	}
+	var tailEnergy float64
+	for i := 0; i < DefaultSampleRate/2; i++ {
+		eL, eR := echo.Process(0, 0, 0, 120.0)
+		tailEnergy += float64(eL*eL + eR*eR)
+	}
+	if tailEnergy < 0.05 {
+		t.Errorf("expected StereoDubEcho to ring out rhythmically after send stops, got tailEnergy=%.5f", tailEnergy)
+	}
+
+	// 4. End-to-end Party DJ transition between two analyzed tracks (one quiet -17 dBFS, one normal -11 dBFS):
+	// verifies auto-gain loudness matching, 4/4 bar-downbeat synchronization, and punchy non-sagging RMS!
+	analyzer := NewAnalyzer()
+	bufA := SynthesizeElectronicTrack(SynthTrackSpec{
+		ID: "party-a", Title: "Party A", BPM: 124, RootMIDI: 45, Minor: true,
+		DurationSec: 44, IntroSec: 6, BuildSec: 4, OutroSec: 8, EnergyLevel: 0.92,
+	}, DefaultSampleRate)
+	bufB := SynthesizeElectronicTrack(SynthTrackSpec{
+		ID: "party-b", Title: "Party B (Quiet Master)", BPM: 126, RootMIDI: 52, Minor: true,
+		DurationSec: 44, IntroSec: 6, BuildSec: 4, OutroSec: 8, EnergyLevel: 0.52, // Quiet master!
+	}, DefaultSampleRate)
+
+	metaA := analyzer.Analyze(dj.PlaylistTrack{ID: "party-a", Title: "Party A"}, bufA)
+	metaB := analyzer.Analyze(dj.PlaylistTrack{ID: "party-b", Title: "Party B"}, bufB)
+
+	if gainB := ComputeAutoGain(&metaB); gainB <= ComputeAutoGain(&metaA)+0.10 {
+		t.Errorf("expected quieter master Track B (Loudness=%.1fdB) to receive higher auto-gain (%.2f) than Track A (Loudness=%.1fdB, gain=%.2f)",
+			metaB.LoudnessDB, gainB, metaA.LoudnessDB, ComputeAutoGain(&metaA))
+	}
+
+	plan := dj.BuildMixPlanWithStrategy(dj.DeckA, metaA, metaB, dj.StrategyParty)
+	if plan.EffectiveStyle() == dj.StyleSmoothFade {
+		t.Fatalf("expected non-fade party style for club tracks, got %q", plan.EffectiveStyle())
+	}
+
+	mixer := NewAudioMixer(DefaultSampleRate, NewClockedNullSink(DefaultSampleRate, DefaultChannels, true))
+	mixer.LoadDeck(dj.DeckA, metaA, bufA, metaA.CueInForStrategy(dj.StrategyParty), true)
+	mixer.LoadDeck(dj.DeckB, metaB, bufB, metaB.CueInForStrategy(dj.StrategyParty), false)
+	mixer.ArmMixPlan(&plan)
+
+	var preMixRMS, midMixRMS, postMixRMS []float64
+	barSyncChecks := 0
+	sawComplete := false
+
+	maxBlocks := (40 * DefaultSampleRate) / mixerBlockFrames
+	for i := 0; i < maxBlocks; i++ {
+		mixer.RenderBlock(mixerBlockFrames)
+		tel := mixer.Telemetry()
+		switch {
+		case tel.State == dj.StatePlaying && tel.ActiveDeck == dj.DeckA && tel.MasterRMS > 0.05:
+			preMixRMS = append(preMixRMS, tel.MasterRMS)
+		case tel.State == dj.StateMixing:
+			if tel.MixProgress >= 0.30 && tel.MixProgress <= 0.70 {
+				midMixRMS = append(midMixRMS, tel.MasterRMS)
+				if plan.EffectiveStyle() == dj.StyleBassSwap && tel.DeckA.BeatInBar > 0 && tel.DeckB.BeatInBar > 0 {
+					// Near middle of a beat (away from exact wrap edge), both decks must share the exact 1..4 BeatInBar!
+					if tel.DeckA.BeatPhase > 0.15 && tel.DeckA.BeatPhase < 0.85 {
+						barSyncChecks++
+						if tel.DeckA.BeatInBar != tel.DeckB.BeatInBar {
+							t.Fatalf("bar downbeat mismatch during 1:1 party mix: DeckA BeatInBar=%d (phase=%.2f) vs DeckB BeatInBar=%d (phase=%.2f)",
+								tel.DeckA.BeatInBar, tel.DeckA.BeatPhase, tel.DeckB.BeatInBar, tel.DeckB.BeatPhase)
+						}
+					}
+				}
+			}
+		case tel.State == dj.StatePlaying && tel.ActiveDeck == dj.DeckB && tel.MasterRMS > 0.05:
+			postMixRMS = append(postMixRMS, tel.MasterRMS)
+			if len(postMixRMS) >= 40 {
+				sawComplete = true
+			}
+		}
+		if sawComplete {
+			break
+		}
+	}
+
+	if !sawComplete || len(preMixRMS) == 0 || len(midMixRMS) == 0 || len(postMixRMS) == 0 {
+		t.Fatalf("expected full Party DJ transition lifecycle (complete=%v pre=%d mid=%d post=%d)",
+			sawComplete, len(preMixRMS), len(midMixRMS), len(postMixRMS))
+	}
+
+	mean := func(xs []float64) float64 {
+		var s float64
+		for _, v := range xs {
+			s += v
+		}
+		return s / float64(len(xs))
+	}
+	preAvg := mean(preMixRMS)
+	midAvg := mean(midMixRMS)
+	postAvg := mean(postMixRMS)
+
+	// Mid-transition energy must NOT collapse below 78% of outgoing/incoming energy (no fade-out dip!),
+	// and auto-gain must bring quiet Track B within ±30% of Track A's RMS!
+	if midAvg < math.Min(preAvg, postAvg)*0.78 {
+		t.Errorf("mid-transition party energy sagged: pre=%.3f mid=%.3f post=%.3f", preAvg, midAvg, postAvg)
+	}
+	if postAvg < preAvg*0.72 {
+		t.Errorf("expected auto-gain to lift quieter Track B close to Track A loudness: pre=%.3f post=%.3f", preAvg, postAvg)
+	}
+}
+
+func TestPartyTransitionCurvesContinuityAndStyles(t *testing.T) {
+	styles := []struct {
+		style dj.TransitionStyle
+		swap  float64
+	}{
+		{dj.StyleBassSwap, 0.50},
+		{dj.StyleDropCut, 0.86},
+		{dj.StyleVocalOverlay, 0.88},
+		{dj.StyleFilterSweep, 0.50},
+		{dj.StyleSmoothFade, 0.50},
+	}
+
+	for _, tc := range styles {
+		t.Run(string(tc.style), func(t *testing.T) {
+			c0 := ComputePartyTransitionCurves(tc.style, 0.0, 16.0, tc.swap, 0.35, 0.40)
+			if c0.OutEQ.Low < 0.99 || c0.OutEQ.Mid < 0.99 || c0.OutEQ.High < 0.99 {
+				t.Fatalf("%s p=0 expected outgoing unity EQ, got %+v", tc.style, c0.OutEQ)
+			}
+			if c0.InEQ.Low > 0.01 || c0.InEQ.Mid > 0.01 || c0.InEQ.High > 0.01 {
+				t.Fatalf("%s p=0 expected incoming silent EQ, got %+v", tc.style, c0.InEQ)
+			}
+
+			c1 := ComputePartyTransitionCurves(tc.style, 1.0, 16.0, tc.swap, 0.35, 0.40)
+			if c1.OutEQ.Low > 0.01 || c1.OutEQ.Mid > 0.01 || c1.OutEQ.High > 0.01 {
+				t.Fatalf("%s p=1 expected outgoing silent EQ, got %+v", tc.style, c1.OutEQ)
+			}
+			if c1.InEQ.Low < 0.99 || c1.InEQ.Mid < 0.99 || c1.InEQ.High < 0.99 || math.Abs(c1.InFilter) > 0.01 {
+				t.Fatalf("%s p=1 expected incoming full open unity EQ/filter, got EQ=%+v filt=%.3f", tc.style, c1.InEQ, c1.InFilter)
+			}
+
+			// Verify click-free C0 continuity across 2000 fine steps.
+			prev := c0
+			const steps = 2000
+			for i := 1; i <= steps; i++ {
+				p := float64(i) / float64(steps)
+				cur := ComputePartyTransitionCurves(tc.style, p, 16.0, tc.swap, 0.35, 0.40)
+				for _, d := range []float64{
+					math.Abs(cur.OutEQ.Low - prev.OutEQ.Low),
+					math.Abs(cur.OutEQ.Mid - prev.OutEQ.Mid),
+					math.Abs(cur.OutEQ.High - prev.OutEQ.High),
+					math.Abs(cur.InEQ.Low - prev.InEQ.Low),
+					math.Abs(cur.InEQ.Mid - prev.InEQ.Mid),
+					math.Abs(cur.InEQ.High - prev.InEQ.High),
+					math.Abs(cur.OutFilter - prev.OutFilter),
+					math.Abs(cur.InFilter - prev.InFilter),
+				} {
+					if d > 0.06 {
+						t.Fatalf("%s discontinuity at p=%.4f (delta=%.4f): prev=%+v cur=%+v", tc.style, p, d, prev, cur)
+					}
+				}
+				prev = cur
+			}
+		})
+	}
+}

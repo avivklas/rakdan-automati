@@ -79,14 +79,19 @@ func TestSelectNextTrackModes(t *testing.T) {
 
 func TestParseCueStrategy(t *testing.T) {
 	cases := map[string]CueStrategy{
-		"":              StrategyConservative,
+		"":              StrategyParty,
+		"party":         StrategyParty,
+		"PARTY-DJ":      StrategyParty,
+		"auto":          StrategyParty,
+		"smart":         StrategyParty,
 		"conservative":  StrategyConservative,
+		"classic":       StrategyConservative,
 		"keep_the_beat": StrategyKeepTheBeat,
 		"keep-the-beat": StrategyKeepTheBeat,
 		"BEAT":          StrategyKeepTheBeat,
 		"mashup":        StrategyMashup,
 		"Mashup":        StrategyMashup,
-		"unknown":       StrategyConservative,
+		"unknown":       StrategyParty,
 	}
 	for in, want := range cases {
 		if got := ParseCueStrategy(in); got != want {
@@ -532,4 +537,170 @@ func TestMixPointOptimizerKeepTheBeatAvoidsBeatlessBreakdown(t *testing.T) {
 	if plan.IncomingStart < in.BeatCueIn {
 		t.Errorf("KeepTheBeat cued incoming before BeatCueIn: got %v, want >= %v", plan.IncomingStart, in.BeatCueIn)
 	}
+}
+
+func makeBarBeatGrid(bpm float64, firstBarOffset, dur time.Duration) ([]time.Duration, int) {
+	beatDur := time.Duration((60.0 / bpm) * float64(time.Second))
+	var prefix []time.Duration
+	for ts := firstBarOffset - beatDur; ts >= 0; ts -= beatDur {
+		prefix = append(prefix, ts)
+	}
+	downIdx := len(prefix)
+	var grid []time.Duration
+	for i := len(prefix) - 1; i >= 0; i-- {
+		grid = append(grid, prefix[i])
+	}
+	for ts := firstBarOffset; ts < dur; ts += beatDur {
+		grid = append(grid, ts)
+	}
+	return grid, downIdx
+}
+
+func TestPartyPlannerSelectsStylesByElementsAndAvoidsFadeInOut(t *testing.T) {
+	dur := 180 * time.Second
+	// Non-zero off-beat bar anchor (0.75s = Beat 1 of Bar 1, whereas 0.25s is Beat 4 pickup!)
+	// to verify TriggerTime and IncomingStart snap strictly to 4/4 Bar Downbeats (beatInBar == 0).
+	outGrid, outDownIdx := makeBarBeatGrid(120.0, 750*time.Millisecond, dur)
+	inGrid, inDownIdx := makeBarBeatGrid(122.0, 600*time.Millisecond, dur)
+
+	// 1. Rhythmic Club Groove Pair -> StyleBassSwap, 100% bar-downbeat aligned, NEVER StyleSmoothFade.
+	t.Run("GrooveBassSwapOnBarDownbeats", func(t *testing.T) {
+		outBeat := makeConstantCurve(180, 0.90)
+		setCurveWindow(outBeat, dur, 0, 8*time.Second, 0.05)
+		setCurveWindow(outBeat, dur, 160*time.Second, dur, 0.05)
+		outVoc := makeConstantCurve(180, 0.65)
+		setCurveWindow(outVoc, dur, 136*time.Second, 160*time.Second, 0.08) // Clean 12-bar instrumental outro groove
+
+		out := TrackMetadata{
+			ID: "club-out", BPM: 120.0, Key: "8A", Duration: dur,
+			EnergyCurve: makeConstantCurve(180, 0.85), BeatCurve: outBeat, RhythmCurve: outBeat, VocalCurve: outVoc,
+			BeatGrid: outGrid, DownbeatIndex: outDownIdx, BarOffset: outGrid[outDownIdx],
+			OptimalCueIn: 8750 * time.Millisecond, OptimalCueOut: 158750 * time.Millisecond,
+			BeatCueIn: 8750 * time.Millisecond, BeatCueOut: 158750 * time.Millisecond, HasBeat: true, Analyzed: true,
+		}
+
+		inBeat := makeConstantCurve(180, 0.90)
+		setCurveWindow(inBeat, dur, 0, 12*time.Second, 0.05)
+		inRhy := makeConstantCurve(180, 0.90)
+		setCurveWindow(inRhy, dur, 0, 4*time.Second, 0.05) // 4..12s percussive hi-hat groove intro before kick!
+		inVoc := makeConstantCurve(180, 0.10)
+		setCurveWindow(inVoc, dur, 36*time.Second, 140*time.Second, 0.80)
+
+		in := TrackMetadata{
+			ID: "club-in", BPM: 122.0, Key: "9A", Duration: dur,
+			EnergyCurve: makeConstantCurve(180, 0.86), BeatCurve: inBeat, RhythmCurve: inRhy, VocalCurve: inVoc,
+			BeatGrid: inGrid, DownbeatIndex: inDownIdx, BarOffset: inGrid[inDownIdx],
+			OptimalCueIn: 12 * time.Second, OptimalCueOut: 160 * time.Second,
+			RhythmCueIn: 4534 * time.Millisecond, BeatCueIn: 12403 * time.Millisecond, BeatCueOut: 160 * time.Second,
+			MelodyCueIn: 12403 * time.Millisecond, HasBeat: true, Analyzed: true,
+		}
+
+		plan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyParty)
+		if plan.EffectiveStyle() != StyleBassSwap {
+			t.Errorf("expected StyleBassSwap on clean rhythmic club tracks, got %q", plan.EffectiveStyle())
+		}
+		if plan.EffectiveStyle() == StyleSmoothFade {
+			t.Fatalf("Party planner must NOT fall back to fade-in-out on beat-driven tracks")
+		}
+		_, _, outTrigBib, _ := out.BeatAndBarPhaseAt(plan.TriggerTime)
+		if outTrigBib != 0 {
+			t.Errorf("expected TriggerTime (%v) on exact 4/4 Bar Downbeat (beatInBar=0), got beatInBar=%d", plan.TriggerTime, outTrigBib)
+		}
+		_, _, inStartBib, _ := in.BeatAndBarPhaseAt(plan.IncomingStart)
+		if inStartBib != 0 {
+			t.Errorf("expected IncomingStart (%v) on exact 4/4 Bar Downbeat (beatInBar=0), got beatInBar=%d", plan.IncomingStart, inStartBib)
+		}
+	})
+
+	// 2. Incoming Vocal Intro + Outgoing Clean Drum Bed -> Party DJ automatically picks StyleVocalOverlay!
+	t.Run("AutoVocalOverlayWhenIncomingHasVocalIntroAndOutgoingHasCleanDrumBed", func(t *testing.T) {
+		outBeat := makeConstantCurve(180, 0.92)
+		setCurveWindow(outBeat, dur, 160*time.Second, dur, 0.04)
+		outVoc := makeConstantCurve(180, 0.72)
+		setCurveWindow(outVoc, dur, 144*time.Second, 160*time.Second, 0.05) // 8-bar clean drum bed before BeatCueOut
+
+		out := TrackMetadata{
+			ID: "drum-bed", BPM: 120.0, Key: "8A", Duration: dur,
+			EnergyCurve: makeConstantCurve(180, 0.85), BeatCurve: outBeat, VocalCurve: outVoc,
+			BeatGrid: outGrid, DownbeatIndex: outDownIdx, BarOffset: outGrid[outDownIdx],
+			OptimalCueIn: 8750 * time.Millisecond, OptimalCueOut: 158750 * time.Millisecond,
+			BeatCueIn: 8750 * time.Millisecond, BeatCueOut: 158750 * time.Millisecond, HasBeat: true, Analyzed: true,
+		}
+
+		inBeat := makeConstantCurve(180, 0.92)
+		setCurveWindow(inBeat, dur, 0, 12*time.Second, 0.04) // Beatless 0..12s
+		inVoc := makeConstantCurve(180, 0.85)
+		setCurveWindow(inVoc, dur, 0, 4*time.Second, 0.02) // 4..12s (4 bars) vocal acapella hook leading into 12s drop!
+
+		SameGrid, SameDown := makeBarBeatGrid(120.0, 0, dur)
+		in := TrackMetadata{
+			ID: "vocal-hook", BPM: 120.0, Key: "8A", Duration: dur,
+			EnergyCurve: makeConstantCurve(180, 0.85), BeatCurve: inBeat, VocalCurve: inVoc,
+			BeatGrid: SameGrid, DownbeatIndex: SameDown, BarOffset: 0,
+			OptimalCueIn: 4 * time.Second, OptimalCueOut: 160 * time.Second,
+			BeatCueIn: 12 * time.Second, BeatCueOut: 160 * time.Second, MelodyCueIn: 4 * time.Second,
+			HasBeat: true, Analyzed: true,
+		}
+
+		plan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyParty)
+		if plan.EffectiveStyle() != StyleVocalOverlay {
+			t.Errorf("expected StrategyParty to auto-select StyleVocalOverlay for clean vocal tease, got %q (plan=%+v)", plan.EffectiveStyle(), plan)
+		}
+		if plan.IncomingStart >= in.BeatCueIn {
+			t.Errorf("expected VocalOverlay IncomingStart (%v) < BeatCueIn (%v)", plan.IncomingStart, in.BeatCueIn)
+		}
+	})
+
+	// 3. Persistent Outgoing Vocals or Key Clash -> Party DJ selects StyleFilterSweep (HPF + Dub Echo) instead of clashing mids!
+	t.Run("FilterSweepWhenOutgoingVocalsPersistAndKeysClash", func(t *testing.T) {
+		outBeat := makeConstantCurve(180, 0.88)
+		outVoc := makeConstantCurve(180, 0.82) // Singer sings all the way to the end!
+		out := TrackMetadata{
+			ID: "nonstop-vox", BPM: 120.0, Key: "8A", Duration: dur,
+			EnergyCurve: makeConstantCurve(180, 0.85), BeatCurve: outBeat, VocalCurve: outVoc,
+			OptimalCueIn: 8 * time.Second, OptimalCueOut: 156 * time.Second,
+			BeatCueIn: 8 * time.Second, BeatCueOut: 156 * time.Second, HasBeat: true, Analyzed: true,
+		}
+		inBeat := makeConstantCurve(180, 0.90)
+		setCurveWindow(inBeat, dur, 0, 12*time.Second, 0.04)
+		in := TrackMetadata{
+			ID: "clash-key", BPM: 128.0, Key: "2B", Duration: dur, // Key clash (dist=7) + +6.7% BPM jump!
+			EnergyCurve: makeConstantCurve(180, 0.85), BeatCurve: inBeat, VocalCurve: makeConstantCurve(180, 0.65),
+			OptimalCueIn: 12 * time.Second, OptimalCueOut: 156 * time.Second,
+			BeatCueIn: 12 * time.Second, BeatCueOut: 156 * time.Second, MelodyCueIn: 12 * time.Second,
+			HasBeat: true, Analyzed: true,
+		}
+
+		plan := BuildMixPlanWithStrategy(DeckA, out, in, StrategyParty)
+		if plan.EffectiveStyle() != StyleFilterSweep && plan.EffectiveStyle() != StyleDropCut {
+			t.Errorf("expected StyleFilterSweep or StyleDropCut on clashing persistent-vocal pair, got %q", plan.EffectiveStyle())
+		}
+	})
+
+	// 4. SmoothFade ONLY when both tracks are beatless/ambient and harmonically compatible!
+	t.Run("SmoothFadeReservedStrictlyForBeatlessHarmonicBridges", func(t *testing.T) {
+		ambOut := TrackMetadata{
+			ID: "amb-out", BPM: 118.0, Key: "8A", Duration: 120 * time.Second,
+			EnergyCurve: makeConstantCurve(120, 0.45),
+			BeatCurve:   makeConstantCurve(120, 0.02),
+			RhythmCurve: makeConstantCurve(120, 0.05),
+			VocalCurve:  makeConstantCurve(120, 0.20),
+			OptimalCueIn: 8 * time.Second, OptimalCueOut: 104 * time.Second,
+			HasBeat: false, Analyzed: true,
+		}
+		ambIn := TrackMetadata{
+			ID: "amb-in", BPM: 118.0, Key: "9A", Duration: 120 * time.Second,
+			EnergyCurve: makeConstantCurve(120, 0.48),
+			BeatCurve:   makeConstantCurve(120, 0.02),
+			RhythmCurve: makeConstantCurve(120, 0.04),
+			VocalCurve:  makeConstantCurve(120, 0.22),
+			OptimalCueIn: 8 * time.Second, OptimalCueOut: 104 * time.Second,
+			HasBeat: false, Analyzed: true,
+		}
+
+		plan := BuildMixPlanWithStrategy(DeckA, ambOut, ambIn, StrategyParty)
+		if plan.EffectiveStyle() != StyleSmoothFade {
+			t.Errorf("expected StyleSmoothFade when both tracks are beatless & harmonically compatible, got %q", plan.EffectiveStyle())
+		}
+	})
 }

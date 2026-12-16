@@ -188,7 +188,7 @@ func NewController(mixer MixerEngine, analyzer AnalysisScheduler, auth AuthStatu
 		rng:            rand.New(rand.NewSource(time.Now().UnixNano())),
 		backend:        BackendLocalMixer,
 		mode:           ModeSequential,
-		strategy:       StrategyConservative,
+		strategy:       StrategyParty,
 		activeDeck:     DeckA,
 		activeIdx:      -1,
 		standbyIdx:     -1,
@@ -956,8 +956,8 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) error {
 				plan := BuildMixPlanWithStrategy(c.activeDeck, *c.activeMeta, c.standbyTrack.meta, c.strategy)
 				c.mixer.ArmMixPlan(&plan)
 				c.statusMessage = fmt.Sprintf(
-					"%s · Re-armed %s -> %s @ %s (%d bars%s)",
-					strategyShortName(c.strategy),
+					"%s (%s) · Re-armed %s -> %s @ %s (%d bars%s)",
+					strategyShortName(c.strategy), transitionStyleLabel(plan.EffectiveStyle()),
 					c.activeMeta.Title, c.standbyTrack.meta.Title,
 					plan.TriggerTime.Round(time.Second), plan.TransitionBars,
 					harmonicRatioSuffix(plan),
@@ -1281,8 +1281,9 @@ func (c *Controller) handleAnalysisResult(res AnalyzedTrack) {
 	plan := BuildMixPlanWithStrategy(c.activeDeck, *c.activeMeta, res.Meta, c.strategy)
 	c.mixer.ArmMixPlan(&plan)
 	c.statusMessage = fmt.Sprintf(
-		"MixPlan armed (%s): %s -> %s at %s (%d bars, %.1f BPM%s)",
-		strategyShortName(c.strategy), c.activeMeta.Title, res.Meta.Title,
+		"MixPlan armed (%s · %s): %s -> %s at %s (%d bars, %.1f BPM%s)",
+		strategyShortName(c.strategy), transitionStyleLabel(plan.EffectiveStyle()),
+		c.activeMeta.Title, res.Meta.Title,
 		plan.TriggerTime.Round(time.Second), plan.TransitionBars, plan.TargetBPM,
 		harmonicRatioSuffix(plan),
 	)
@@ -1296,8 +1297,25 @@ func harmonicRatioSuffix(plan MixPlan) string {
 	return fmt.Sprintf(", %d:%d harmonic sync", inB, outB)
 }
 
+func transitionStyleLabel(style TransitionStyle) string {
+	switch style {
+	case StyleDropCut:
+		return "Drop Slam"
+	case StyleVocalOverlay:
+		return "Vocal Overlay"
+	case StyleFilterSweep:
+		return "Filter + Echo Sweep"
+	case StyleSmoothFade:
+		return "Harmonic Blend"
+	default:
+		return "Groove Bass Swap"
+	}
+}
+
 func strategyShortName(s CueStrategy) string {
 	switch s {
+	case StrategyParty:
+		return "Party DJ"
 	case StrategyKeepTheBeat:
 		return "Keep the Beat"
 	case StrategyMashup:
@@ -1309,6 +1327,8 @@ func strategyShortName(s CueStrategy) string {
 
 func strategyStatusLabel(s CueStrategy) string {
 	switch s {
+	case StrategyParty:
+		return "Cue strategy: Party DJ — BPM, 4/4 bars & beat/rhythm/vocal-aware club transitions"
 	case StrategyKeepTheBeat:
 		return "Cue strategy: Keep the Beat — always starting where beat starts"
 	case StrategyMashup:
@@ -1350,10 +1370,23 @@ func (c *Controller) handleEngineEvent(ev EngineEvent) {
 	}
 	switch ev.Type {
 	case EngineEventMixStarted:
-		if c.strategy == StrategyMashup {
-			c.statusMessage = fmt.Sprintf("Mashup phasing in progress -> Deck %s (layering voice/melody over beat)", c.activeDeck.Other())
-		} else {
-			c.statusMessage = fmt.Sprintf("Beatmatched EQ transition in progress -> Deck %s", c.activeDeck.Other())
+		style := StyleBassSwap
+		if mt := c.mixer.Telemetry(); mt.ArmedPlan != nil {
+			style = mt.ArmedPlan.EffectiveStyle()
+		} else if c.strategy == StrategyMashup {
+			style = StyleVocalOverlay
+		}
+		switch style {
+		case StyleVocalOverlay:
+			c.statusMessage = fmt.Sprintf("Vocal Overlay active -> Deck %s (riding incoming vocals over beat)", c.activeDeck.Other())
+		case StyleDropCut:
+			c.statusMessage = fmt.Sprintf("Party Drop Slam building -> Deck %s (HPF riser + dub echo into Beat 1)", c.activeDeck.Other())
+		case StyleFilterSweep:
+			c.statusMessage = fmt.Sprintf("Filter + Dub Echo Sweep active -> Deck %s", c.activeDeck.Other())
+		case StyleSmoothFade:
+			c.statusMessage = fmt.Sprintf("Harmonic atmospheric blend in progress -> Deck %s", c.activeDeck.Other())
+		default:
+			c.statusMessage = fmt.Sprintf("Bar-locked Groove Bass Swap active -> Deck %s", c.activeDeck.Other())
 		}
 
 	case EngineEventMixCompleted:

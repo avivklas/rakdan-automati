@@ -36,9 +36,12 @@ type deckRuntime struct {
 	pos        float64
 	playing    bool
 	tempoRatio float64
+	autoGain   float64
 	volume     float64
 	eq         dj.EQBandLevels
+	filterPos  float64
 	eqFilter   *ThreeBandEQ
+	djFilter   *StereoDJFilter
 	liveRMS    float64
 	analyzing  bool
 }
@@ -47,33 +50,49 @@ func newDeckRuntime(id dj.DeckID, sampleRate int) *deckRuntime {
 	return &deckRuntime{
 		id:         id,
 		tempoRatio: 1.0,
+		autoGain:   1.0,
 		volume:     1.0,
 		eq:         dj.EQBandLevels{Low: 1, Mid: 1, High: 1},
 		eqFilter:   NewThreeBandEQ(sampleRate),
+		djFilter:   NewStereoDJFilter(sampleRate),
 	}
 }
 
 func (d *deckRuntime) resetUnity() {
 	d.tempoRatio = 1.0
 	d.volume = 1.0
+	d.filterPos = 0.0
 	d.eq = dj.EQBandLevels{Low: 1, Mid: 1, High: 1}
 }
 
-func (d *deckRuntime) beatPhase() float64 {
+func (d *deckRuntime) beatAndBarState() (beatPhase float64, beatInBar int) {
 	if d.buffer == nil || d.meta == nil || d.meta.BPM <= 0 {
-		return 0
+		return 0, 0
+	}
+	posDur := d.buffer.DurationForFrame(d.pos)
+	if len(d.meta.BeatGrid) >= 2 || d.meta.BarOffset > 0 {
+		_, bp, bib, _ := d.meta.BeatAndBarPhaseAt(posDur)
+		return bp, bib + 1
 	}
 	beatSec := 60.0 / d.meta.BPM
 	posSec := d.pos / float64(d.buffer.SampleRate)
 	rel := (posSec - d.meta.FirstBeatOffset.Seconds()) / beatSec
-	frac := math.Mod(rel, 1.0)
+	whole := int(math.Floor(rel))
+	frac := rel - float64(whole)
 	if frac < 0 {
 		frac += 1.0
 	}
-	return frac
+	bib := ((whole % 4) + 4) % 4
+	return frac, bib + 1
+}
+
+func (d *deckRuntime) beatPhase() float64 {
+	bp, _ := d.beatAndBarState()
+	return bp
 }
 
 func (d *deckRuntime) snapshot() dj.DeckSnapshot {
+	bp, bib := d.beatAndBarState()
 	snap := dj.DeckSnapshot{
 		ID:         d.id,
 		Playing:    d.playing,
@@ -84,8 +103,10 @@ func (d *deckRuntime) snapshot() dj.DeckSnapshot {
 			Mid:  math.Round(d.eq.Mid*1000) / 1000,
 			High: math.Round(d.eq.High*1000) / 1000,
 		},
+		FilterPos: math.Round(d.filterPos*1000) / 1000,
 		LiveRMS:   math.Round(d.liveRMS*1000) / 1000,
-		BeatPhase: math.Round(d.beatPhase()*1000) / 1000,
+		BeatPhase: math.Round(bp*1000) / 1000,
+		BeatInBar: bib,
 		Analyzing: d.analyzing,
 	}
 	if d.meta != nil {
@@ -105,12 +126,15 @@ func (d *deckRuntime) snapshot() dj.DeckSnapshot {
 
 type activeTransition struct {
 	plan          dj.MixPlan
+	style         dj.TransitionStyle
 	outDeck       dj.DeckID
 	inDeck        dj.DeckID
 	outNaturalBPM float64
 	inNaturalBPM  float64
 	beatRatio     float64 // Harmonic ratio inBeats/outBeats (e.g., 1.0, 0.75 for 3:4, 0.5 for 1:2)
 	curOutBPM     float64 // Live rate-limited outgoing effective BPM during transition
+	phaseTrim     float64 // Subtle BeatGrid PLL phase-lock trim in [0.9965, 1.0035]
+	echoSend      float64 // Live outgoing dub echo send [0..1]
 	totalBeats    float64 // Total musical outgoing beats spanning the transition
 	elapsedBeats  float64 // Elapsed musical outgoing beats so far
 }
@@ -130,7 +154,8 @@ type MixerTelemetry struct {
 }
 
 // AudioMixer runs the real-time dual-deck mixing loop, handling sample-accurate
-// cue triggering, downbeat phase alignment, tempo-matching, and EQ bass-swap crossfades.
+// cue triggering, bar-downbeat phase alignment, tempo-matching, resonant DJ filtering,
+// tempo-synced dub echo tails, and party EQ transitions.
 type AudioMixer struct {
 	mu                sync.RWMutex
 	sampleRate        int
@@ -138,6 +163,7 @@ type AudioMixer struct {
 	events            chan MixerEvent
 	deckA             *deckRuntime
 	deckB             *deckRuntime
+	dubEcho           *StereoDubEcho
 	activeDeck        dj.DeckID
 	paused            bool
 	crossfader        float64 // 0.0 = Deck A, 1.0 = Deck B
@@ -173,31 +199,58 @@ func clampTempoRatio(r float64) float64 {
 	return r
 }
 
-// melodyLevelAt samples the track's normalized vocal/melody curve at posSec in [0, 1].
-// When a track has no analyzed MelodyCurve, it returns a conservative 0.5 default.
-func melodyLevelAt(meta *dj.TrackMetadata, posSec float64) float64 {
-	if meta == nil || len(meta.MelodyCurve) == 0 || meta.Duration <= 0 {
-		return 0.5
+func sampleNormalizedCurve(curve []float64, dur time.Duration, posSec float64, fallback float64) float64 {
+	if len(curve) == 0 || dur <= 0 {
+		return fallback
 	}
-	durSec := meta.Duration.Seconds()
+	durSec := dur.Seconds()
 	if durSec <= 0 {
-		return 0.5
+		return fallback
 	}
 	frac := posSec / durSec
 	if frac <= 0 {
-		return clamp01(meta.MelodyCurve[0])
+		return clamp01(curve[0])
 	}
 	if frac >= 1 {
-		return clamp01(meta.MelodyCurve[len(meta.MelodyCurve)-1])
+		return clamp01(curve[len(curve)-1])
 	}
-	fIdx := frac * float64(len(meta.MelodyCurve)-1)
+	fIdx := frac * float64(len(curve)-1)
 	i0 := int(math.Floor(fIdx))
 	i1 := i0 + 1
-	if i1 >= len(meta.MelodyCurve) {
-		return clamp01(meta.MelodyCurve[len(meta.MelodyCurve)-1])
+	if i1 >= len(curve) {
+		return clamp01(curve[len(curve)-1])
 	}
 	t := fIdx - float64(i0)
-	return clamp01(meta.MelodyCurve[i0]*(1.0-t) + meta.MelodyCurve[i1]*t)
+	return clamp01(curve[i0]*(1.0-t) + curve[i1]*t)
+}
+
+// melodyLevelAt samples the track's normalized vocal/melody curve at posSec in [0, 1] for pitch-slew protection.
+func melodyLevelAt(meta *dj.TrackMetadata, posSec float64) float64 {
+	if meta == nil {
+		return 0.5
+	}
+	if len(meta.MelodyCurve) > 0 {
+		m := sampleNormalizedCurve(meta.MelodyCurve, meta.Duration, posSec, 0.5)
+		if len(meta.VocalCurve) > 0 {
+			v := sampleNormalizedCurve(meta.VocalCurve, meta.Duration, posSec, 0.0)
+			if v > m {
+				return v
+			}
+		}
+		return m
+	}
+	if len(meta.VocalCurve) > 0 {
+		return sampleNormalizedCurve(meta.VocalCurve, meta.Duration, posSec, 0.5)
+	}
+	return 0.5
+}
+
+// vocalLevelAt samples the track's dedicated sustained tonal vocal presence at posSec in [0, 1] for EQ vocal-pocket carving.
+func vocalLevelAt(meta *dj.TrackMetadata, posSec float64) float64 {
+	if meta == nil {
+		return 0.25
+	}
+	return sampleNormalizedCurve(meta.EffectiveVocalCurve(), meta.Duration, posSec, 0.25)
 }
 
 // tempoSlewRatePerSec returns the maximum fractional tempo/pitch change rate (|d(ln(ratio))/dt|)
@@ -251,6 +304,7 @@ func NewAudioMixer(sampleRate int, sink OutputSink) *AudioMixer {
 		events:            make(chan MixerEvent, 16),
 		deckA:             newDeckRuntime(dj.DeckA, sampleRate),
 		deckB:             newDeckRuntime(dj.DeckB, sampleRate),
+		dubEcho:           NewStereoDubEcho(sampleRate),
 		activeDeck:        dj.DeckA,
 		paused:            true,
 		crossfader:        0.0,
@@ -290,7 +344,9 @@ func (m *AudioMixer) LoadDeck(id dj.DeckID, meta dj.TrackMetadata, buf *Buffer, 
 	d.buffer = buf
 	d.cueStart = cueStart
 	d.analyzing = false
+	d.autoGain = ComputeAutoGain(&mCopy)
 	d.eqFilter.Reset()
+	d.djFilter.Reset()
 	d.resetUnity()
 	if buf != nil {
 		d.pos = buf.FrameForDuration(cueStart)
@@ -350,6 +406,7 @@ func (m *AudioMixer) Stop() {
 	m.paused = true
 	m.armedPlan = nil
 	m.transition = nil
+	m.dubEcho.Reset()
 	m.deckA.playing = false
 	m.deckB.playing = false
 	m.deckA.liveRMS = 0
@@ -380,7 +437,7 @@ func (m *AudioMixer) SetMuted(muted bool) {
 }
 
 // TriggerMixNow immediately begins the armed MixPlan (or transitions to the standby deck)
-// on the next audio block, aligned downbeat-to-downbeat.
+// on the next audio block, aligned bar-downbeat to bar-downbeat.
 func (m *AudioMixer) TriggerMixNow() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -413,7 +470,9 @@ func (m *AudioMixer) ForceSwapToStandby() (dj.DeckID, string, string, bool) {
 	outDeck.liveRMS = 0
 	outDeck.resetUnity()
 
+	m.dubEcho.Reset()
 	inDeck.eqFilter.Reset()
+	inDeck.djFilter.Reset()
 	inDeck.resetUnity()
 	inDeck.pos = inDeck.buffer.FrameForDuration(inDeck.cueStart)
 	inDeck.playing = true
@@ -450,6 +509,9 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		inBPM = outBPM
 	}
 
+	style := plan.EffectiveStyle()
+	plan.Style = style
+
 	// Determine harmonic beat alignment ratio (p incoming beats : q outgoing beats).
 	ratioIn, ratioOut := plan.BeatRatioIn, plan.BeatRatioOut
 	if ratioIn <= 0 || ratioOut <= 0 {
@@ -459,73 +521,143 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 	}
 	beatRatio := float64(ratioIn) / float64(ratioOut)
 
-	// Align incoming cue start to match outgoing deck's exact harmonic beat cycle phase
-	// so both tracks hit shared cycle downbeats together to the exact sample.
-	inBeatSec := 60.0 / inBPM
-	baseStartSec := plan.IncomingStart.Seconds()
-	inOffset := inDeck.meta.FirstBeatOffset.Seconds()
-	baseBeats := (baseStartSec - inOffset) / inBeatSec
+	outPosDur := outDeck.buffer.DurationForFrame(outDeck.pos)
+	hasOutBars := len(outDeck.meta.BeatGrid) >= 4 || outDeck.meta.BarOffset > 0
+	hasInBars := len(inDeck.meta.BeatGrid) >= 4 || inDeck.meta.BarOffset > 0
+	neverBeforeBeat := plan.Strategy == dj.StrategyKeepTheBeat ||
+		(plan.Strategy == dj.StrategyParty && style != dj.StyleVocalOverlay && inDeck.meta.HasBeat && plan.IncomingStart >= inDeck.meta.BeatCueIn-50*time.Millisecond)
 
-	var alignedBeats float64
-	if ratioIn == 1 && ratioOut == 1 {
-		outPhase := outDeck.beatPhase()
-		var nearestBeat float64
-		if plan.Strategy == dj.StrategyKeepTheBeat {
-			// Never round backward before BeatCueIn into a no-beat phase.
-			nearestBeat = math.Ceil(baseBeats - 1e-6)
+	var alignedStartSec float64
+	var outBeatInBar int
+	var outBeatPhase float64
+
+	if len(inDeck.meta.BeatGrid) >= 2 || hasInBars {
+		// Sample-accurate BeatGrid & 4/4 Bar Downbeat phase alignment!
+		var outBeatIdx float64
+		outBeatIdx, outBeatPhase, outBeatInBar, _ = outDeck.meta.BeatAndBarPhaseAt(outPosDur)
+		inBaseIdx, _, _, _ := inDeck.meta.BeatAndBarPhaseAt(plan.IncomingStart)
+
+		var alignedInIdx float64
+		if ratioIn == 1 && ratioOut == 1 {
+			var nearestBeat float64
+			if neverBeforeBeat {
+				nearestBeat = math.Ceil(inBaseIdx - 1e-6)
+			} else {
+				nearestBeat = math.Round(inBaseIdx)
+			}
+			// Match 4/4 Bar Beat-in-Bar (1..4) when both tracks have bar grids and we're not counting
+			// an exact pre-drop vocal lead-in phrase (e.g. if user tapped Mix Now mid-bar).
+			if hasOutBars && hasInBars && style != dj.StyleVocalOverlay && style != dj.StyleDropCut {
+				_, _, candInBib, _ := inDeck.meta.BeatAndBarPhaseAt(inDeck.meta.TimeForBeatIndex(nearestBeat))
+				barShift := ((outBeatInBar - candInBib) % 4 + 4) % 4
+				if barShift > 0 {
+					nearestBeat += float64(barShift)
+				}
+			}
+			alignedInIdx = nearestBeat + outBeatPhase
 		} else {
-			nearestBeat = math.Round(baseBeats)
+			outCyclePhase := math.Mod(outBeatIdx, float64(ratioOut)) / float64(ratioOut)
+			if outCyclePhase < 0 {
+				outCyclePhase += 1.0
+			}
+			targetInPhase := outCyclePhase * float64(ratioIn)
+			var cycleIdx float64
+			if neverBeforeBeat {
+				cycleIdx = math.Ceil((inBaseIdx-targetInPhase)/float64(ratioIn) - 1e-6)
+			} else {
+				cycleIdx = math.Round((inBaseIdx - targetInPhase) / float64(ratioIn))
+			}
+			alignedInIdx = cycleIdx*float64(ratioIn) + targetInPhase
 		}
-		if nearestBeat < 0 {
-			nearestBeat = 0
-		}
-		alignedBeats = nearestBeat + outPhase
+		alignedStartSec = inDeck.meta.TimeForBeatIndex(alignedInIdx).Seconds()
 	} else {
-		outBeatSec := 60.0 / outBPM
-		outPosSec := outDeck.pos / float64(outDeck.buffer.SampleRate)
-		outRelBeats := (outPosSec - outDeck.meta.FirstBeatOffset.Seconds()) / outBeatSec
-		outCyclePhase := math.Mod(outRelBeats, float64(ratioOut)) / float64(ratioOut)
-		if outCyclePhase < 0 {
-			outCyclePhase += 1.0
-		}
-		targetInPhase := outCyclePhase * float64(ratioIn)
-		var cycleIdx float64
-		if plan.Strategy == dj.StrategyKeepTheBeat {
-			cycleIdx = math.Ceil((baseBeats-targetInPhase)/float64(ratioIn) - 1e-6)
+		// Parametric fallback for lightweight synthetic metadata without BeatGrid.
+		inBeatSec := 60.0 / inBPM
+		baseStartSec := plan.IncomingStart.Seconds()
+		inOffset := inDeck.meta.FirstBeatOffset.Seconds()
+		baseBeats := (baseStartSec - inOffset) / inBeatSec
+
+		var alignedBeats float64
+		if ratioIn == 1 && ratioOut == 1 {
+			outBeatPhase = outDeck.beatPhase()
+			var nearestBeat float64
+			if neverBeforeBeat {
+				nearestBeat = math.Ceil(baseBeats - 1e-6)
+			} else {
+				nearestBeat = math.Round(baseBeats)
+			}
+			if nearestBeat < 0 {
+				nearestBeat = 0
+			}
+			alignedBeats = nearestBeat + outBeatPhase
 		} else {
-			cycleIdx = math.Round((baseBeats - targetInPhase) / float64(ratioIn))
+			outBeatSec := 60.0 / outBPM
+			outPosSec := outDeck.pos / float64(outDeck.buffer.SampleRate)
+			outRelBeats := (outPosSec - outDeck.meta.FirstBeatOffset.Seconds()) / outBeatSec
+			outCyclePhase := math.Mod(outRelBeats, float64(ratioOut)) / float64(ratioOut)
+			if outCyclePhase < 0 {
+				outCyclePhase += 1.0
+			}
+			targetInPhase := outCyclePhase * float64(ratioIn)
+			var cycleIdx float64
+			if neverBeforeBeat {
+				cycleIdx = math.Ceil((baseBeats-targetInPhase)/float64(ratioIn) - 1e-6)
+			} else {
+				cycleIdx = math.Round((baseBeats - targetInPhase) / float64(ratioIn))
+			}
+			if cycleIdx < 0 {
+				cycleIdx = 0
+			}
+			alignedBeats = cycleIdx*float64(ratioIn) + targetInPhase
 		}
-		if cycleIdx < 0 {
-			cycleIdx = 0
-		}
-		alignedBeats = cycleIdx*float64(ratioIn) + targetInPhase
+		alignedStartSec = inOffset + alignedBeats*inBeatSec
 	}
-	alignedStartSec := inOffset + alignedBeats*inBeatSec
 	if alignedStartSec < 0 {
 		alignedStartSec = 0
 	}
 
 	// Compute transition length in exact musical outgoing beats (4 outgoing beats per bar) so
-	// beat-swap and mashup drops land on exact downbeats regardless of rate-limited tempo glides.
+	// bass swaps, drop slams, and vocal-overlay drops land on exact bar downbeats.
 	bars := plan.TransitionBars
 	if bars <= 0 {
 		bars = 4
 	}
 	plannedOutBeats := float64(bars * 4)
-	if plan.Strategy == dj.StrategyMashup {
+	isPreDropPhrase := style == dj.StyleVocalOverlay || (style == dj.StyleDropCut && plan.BeatSwapProgress >= 0.65)
+	if isPreDropPhrase {
 		swap := plan.BeatSwapProgress
 		if swap <= 0 {
 			swap = 0.88
 			plan.BeatSwapProgress = swap
 		}
 		if swap >= 0.40 && swap <= 0.96 {
-			// [0 .. swap] spans the exact mashup phrase (bars*4 outgoing beats), followed by the brief post-drop lock.
+			// [0 .. swap] spans the exact pre-drop phrase (bars*4 outgoing beats), followed by the brief post-drop lock.
 			plannedOutBeats = plannedOutBeats / swap
+		}
+	} else {
+		if plan.BeatSwapProgress <= 0 || plan.BeatSwapProgress >= 0.95 {
+			plan.BeatSwapProgress = 0.50
+		}
+		// If triggered mid-bar (e.g. manual Mix Now), snap the midpoint bass swap onto the nearest upcoming Bar Downbeat!
+		if ratioIn == 1 && ratioOut == 1 && hasOutBars && outBeatInBar > 0 && plannedOutBeats >= 8.0 {
+			firstBarBeats := float64(4-outBeatInBar) - outBeatPhase
+			if firstBarBeats < 1.0 {
+				firstBarBeats += 4.0
+			}
+			targetMid := 0.50 * plannedOutBeats
+			mBars := math.Round((targetMid - firstBarBeats) / 4.0)
+			if mBars < 0 {
+				mBars = 0
+			}
+			swapBeats := firstBarBeats + mBars*4.0
+			if swapBeats >= 2.0 && swapBeats <= plannedOutBeats-2.0 {
+				plan.BeatSwapProgress = math.Round((swapBeats/plannedOutBeats)*1000) / 1000
+			}
 		}
 	}
 	totalOutBeats := plannedOutBeats
 
-	// Clamp transition beats to remaining track-native audio on both decks so we never run dry mid-fade.
+	// Clamp transition beats to remaining track-native audio on both decks so we never run dry mid-transition.
 	outRemainSec := float64(outDeck.buffer.NumFrames()-int(outDeck.pos)) / float64(outDeck.buffer.SampleRate)
 	outRemainBeats := (outRemainSec - 0.5) * (outBPM / 60.0)
 	if outRemainSec > 1.5 && totalOutBeats > outRemainBeats {
@@ -537,8 +669,7 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 		totalOutBeats = math.Max(4.0, inRemainOutBeats)
 	}
 
-	// If transition was shortened (e.g. late Mix Now), keep mashup sharp drop inside safe bounds.
-	if plan.Strategy == dj.StrategyMashup && totalOutBeats < plannedOutBeats*0.85 {
+	if isPreDropPhrase && totalOutBeats < plannedOutBeats*0.85 {
 		if plan.BeatSwapProgress > 0.88 || plan.BeatSwapProgress <= 0 {
 			plan.BeatSwapProgress = 0.84
 		}
@@ -552,22 +683,31 @@ func (m *AudioMixer) startTransitionLocked(plan dj.MixPlan) bool {
 	}
 
 	inDeck.eqFilter.Reset()
+	inDeck.djFilter.Reset()
 	inDeck.pos = inDeck.buffer.FrameForDuration(time.Duration(alignedStartSec * float64(time.Second)))
 	inDeck.playing = true
 	inDeck.tempoRatio = clampTempoRatio((startOutBPM * beatRatio) / inBPM)
 	inDeck.volume = 1.0
-	outEQ, inEQ := ComputeTransitionEQ(plan.Strategy, 0, plan.BeatSwapProgress)
-	outDeck.eq = outEQ
-	inDeck.eq = inEQ
+
+	outVoc := vocalLevelAt(outDeck.meta, outDeck.pos/float64(outDeck.buffer.SampleRate))
+	inVoc := vocalLevelAt(inDeck.meta, alignedStartSec)
+	initCurves := ComputePartyTransitionCurves(style, 0, math.Max(1.0, totalOutBeats), plan.BeatSwapProgress, outVoc, inVoc)
+	outDeck.eq = initCurves.OutEQ
+	inDeck.eq = initCurves.InEQ
+	outDeck.filterPos = initCurves.OutFilter
+	inDeck.filterPos = initCurves.InFilter
 
 	m.transition = &activeTransition{
 		plan:          plan,
+		style:         style,
 		outDeck:       outID,
 		inDeck:        inID,
 		outNaturalBPM: outBPM,
 		inNaturalBPM:  inBPM,
 		beatRatio:     beatRatio,
 		curOutBPM:     startOutBPM,
+		phaseTrim:     1.0,
+		echoSend:      initCurves.EchoSend,
 		totalBeats:    math.Max(1.0, totalOutBeats),
 		elapsedBeats:  0,
 	}
@@ -634,10 +774,7 @@ func (m *AudioMixer) Telemetry() MixerTelemetry {
 }
 
 // soloTempoTargetLocked determines the active deck's target tempo ratio and melody-aware slew rate
-// outside of an active transition:
-//   - Ahead of an armed MixPlan (within PreRampLeadDuration of TriggerTime): smoothly pre-ramps
-//     toward PreRampTargetRatio so tempos arrive aligned before the snappy transition begins.
-//   - Otherwise: smoothly settles any residual tempo offset back toward unity (1.0) without snapping.
+// outside of an active transition.
 func (m *AudioMixer) soloTempoTargetLocked(active *deckRuntime) (targetRatio float64, slewRate float64) {
 	curPosSec := active.pos / float64(active.buffer.SampleRate)
 	mel := melodyLevelAt(active.meta, curPosSec)
@@ -661,7 +798,7 @@ func (m *AudioMixer) soloTempoTargetLocked(active *deckRuntime) (targetRatio flo
 }
 
 // RenderBlock synthesizes a single interleaved stereo block (frames * 2 samples)
-// and advances deck playheads, transitions, and telemetry. Exported for deterministic unit testing.
+// and advances deck playheads, transitions, DJ filters, dub echo, and telemetry.
 func (m *AudioMixer) RenderBlock(frames int) []float32 {
 	out := make([]float32, frames*DefaultChannels)
 
@@ -689,9 +826,10 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 
 	dt := 1.0 / float64(m.sampleRate)
 
-	// Precompute block-level rate-limit factors (~11.6 ms cadence matches MelodyCurve & avoids per-sample exp()).
 	var (
 		trMaxFactor   float64
+		trOutVoc      float64
+		trInVoc       float64
 		soloTarget    float64
 		soloMaxFactor float64
 		soloReady     bool
@@ -712,19 +850,49 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 		inDeck := m.deckLocked(tr.inDeck)
 		var outMel, inMel float64
 		if outDeck.buffer != nil {
-			outMel = melodyLevelAt(outDeck.meta, outDeck.pos/float64(outDeck.buffer.SampleRate))
+			outPosSec := outDeck.pos / float64(outDeck.buffer.SampleRate)
+			outMel = melodyLevelAt(outDeck.meta, outPosSec)
+			trOutVoc = vocalLevelAt(outDeck.meta, outPosSec)
 		}
 		if inDeck.buffer != nil {
-			inMel = melodyLevelAt(inDeck.meta, inDeck.pos/float64(inDeck.buffer.SampleRate))
+			inPosSec := inDeck.pos / float64(inDeck.buffer.SampleRate)
+			inMel = melodyLevelAt(inDeck.meta, inPosSec)
+			trInVoc = vocalLevelAt(inDeck.meta, inPosSec)
 		}
 		outMidW := math.Min(1.0, outDeck.eq.Mid)
 		inMidW := math.Min(1.0, inDeck.eq.Mid)
-		if tr.plan.Strategy == dj.StrategyMashup {
-			// Mashup puts incoming vocals/melody front-and-center immediately on entry.
+		if tr.style == dj.StyleVocalOverlay {
 			inMidW = math.Max(inMidW, 0.85)
 		}
 		activeMel := clamp01(math.Hypot(outMel*outMidW, inMel*inMidW))
 		trMaxFactor = math.Exp(tempoSlewRatePerSec(activeMel) * dt)
+
+		// Subtle BeatGrid phase-lock servo (PLL) for 1:1 rhythmic transitions when both tracks have
+		// tracked BeatGrids: corrects micro-drift within ±0.25% (~4 cents) while strictly honoring slew caps.
+		targetTrim := 1.0
+		if tr.beatRatio == 1.0 && outDeck.buffer != nil && inDeck.buffer != nil &&
+			outDeck.meta != nil && inDeck.meta != nil &&
+			len(outDeck.meta.BeatGrid) >= 8 && len(inDeck.meta.BeatGrid) >= 8 {
+			_, outBP, _, _ := outDeck.meta.BeatAndBarPhaseAt(outDeck.buffer.DurationForFrame(outDeck.pos))
+			_, inBP, _, _ := inDeck.meta.BeatAndBarPhaseAt(inDeck.buffer.DurationForFrame(inDeck.pos))
+			errPhase := outBP - inBP
+			if errPhase > 0.5 {
+				errPhase -= 1.0
+			} else if errPhase < -0.5 {
+				errPhase += 1.0
+			}
+			if math.Abs(errPhase) > 0.004 && math.Abs(errPhase) < 0.35 {
+				adj := errPhase * 0.012
+				if adj > 0.0025 {
+					adj = 0.0025
+				} else if adj < -0.0025 {
+					adj = -0.0025
+				}
+				targetTrim = 1.0 + adj
+			}
+		}
+		blockTrimStep := math.Exp(0.0004 * float64(frames) * dt)
+		tr.phaseTrim = slewByFactor(tr.phaseTrim, targetTrim, blockTrimStep)
 	} else {
 		updateSoloTempo()
 	}
@@ -739,53 +907,46 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 			m.currentMasterGain = targetGain
 		}
 
-		// Update rate-limited tempo-matching and EQ bass-swap gains during active transition,
-		// or gentle pre-ramp / post-mix tempo settling during solo playback.
+		var curEchoSend float64
+		var echoDeck dj.DeckID
+		liveBPM := 124.0
+		if act := m.deckLocked(m.activeDeck); act.meta != nil && act.meta.BPM > 0 {
+			liveBPM = act.meta.BPM * act.tempoRatio
+		}
+
 		if tr := m.transition; tr != nil {
 			prog := tr.elapsedBeats / tr.totalBeats
 			if prog >= 1.0 {
 				m.finishTransitionLocked()
 				updateSoloTempo()
 			} else {
-				// Rate-limit outgoing tempo toward inNaturalBPM/beatRatio while keeping incoming
-				// tempo locked at the exact harmonic ratio (inEffectiveBPM / outEffectiveBPM == beatRatio).
 				r := tr.beatRatio
 				if r <= 0 {
 					r = 1.0
 				}
 				outEndBPM := tr.inNaturalBPM / r
-				xfadePos := prog
-				if tr.plan.Strategy == dj.StrategyMashup {
-					swap := tr.plan.BeatSwapProgress
-					if swap <= 0 {
-						swap = 0.88
-					}
-					// Mirror the snappy DJ switch visually on the crossfader.
-					const hw = 0.015
-					switch {
-					case prog < swap-hw:
-						xfadePos = 0.45 * math.Min(1.0, prog/0.14)
-					case prog <= swap+hw:
-						t := (prog - (swap - hw)) / (2.0 * hw)
-						xfadePos = 0.45 + 0.55*t
-					default:
-						xfadePos = 1.0
-					}
-				}
 				tr.curOutBPM = slewByFactor(tr.curOutBPM, outEndBPM, trMaxFactor)
+
 				outDeck := m.deckLocked(tr.outDeck)
 				inDeck := m.deckLocked(tr.inDeck)
 				outDeck.tempoRatio = clampTempoRatio(tr.curOutBPM / tr.outNaturalBPM)
-				inDeck.tempoRatio = clampTempoRatio((tr.curOutBPM * r) / tr.inNaturalBPM)
+				targetInRatio := clampTempoRatio(((tr.curOutBPM * r) / tr.inNaturalBPM) * tr.phaseTrim)
+				inDeck.tempoRatio = clampTempoRatio(slewByFactor(inDeck.tempoRatio, targetInRatio, trMaxFactor))
 
-				outEQ, inEQ := ComputeTransitionEQ(tr.plan.Strategy, prog, tr.plan.BeatSwapProgress)
-				outDeck.eq = outEQ
-				inDeck.eq = inEQ
+				curves := ComputePartyTransitionCurves(tr.style, prog, tr.totalBeats, tr.plan.BeatSwapProgress, trOutVoc, trInVoc)
+				outDeck.eq = curves.OutEQ
+				inDeck.eq = curves.InEQ
+				outDeck.filterPos = curves.OutFilter
+				inDeck.filterPos = curves.InFilter
+				tr.echoSend = curves.EchoSend
+				curEchoSend = curves.EchoSend
+				echoDeck = tr.outDeck
+				liveBPM = tr.curOutBPM
 
 				if tr.outDeck == dj.DeckA {
-					m.crossfader = xfadePos
+					m.crossfader = curves.Crossfader
 				} else {
-					m.crossfader = 1.0 - xfadePos
+					m.crossfader = 1.0 - curves.Crossfader
 				}
 				tr.elapsedBeats += (outDeck.tempoRatio * tr.outNaturalBPM / 60.0) * dt
 			}
@@ -803,7 +964,10 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 		if m.deckA.playing && m.deckA.buffer != nil {
 			if m.deckA.pos < float64(m.deckA.buffer.NumFrames()) {
 				rawL, rawR := m.deckA.buffer.SampleStereoInterpolated(m.deckA.pos)
-				aL, aR = m.deckA.eqFilter.Process(rawL, rawR, m.deckA.eq)
+				rawL *= float32(m.deckA.autoGain)
+				rawR *= float32(m.deckA.autoGain)
+				eqL, eqR := m.deckA.eqFilter.Process(rawL, rawR, m.deckA.eq)
+				aL, aR = m.deckA.djFilter.Process(eqL, eqR, m.deckA.filterPos)
 				aL *= float32(m.deckA.volume)
 				aR *= float32(m.deckA.volume)
 				m.deckA.pos += m.deckA.tempoRatio * (float64(m.deckA.buffer.SampleRate) / float64(m.sampleRate))
@@ -816,7 +980,10 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 		if m.deckB.playing && m.deckB.buffer != nil {
 			if m.deckB.pos < float64(m.deckB.buffer.NumFrames()) {
 				rawL, rawR := m.deckB.buffer.SampleStereoInterpolated(m.deckB.pos)
-				bL, bR = m.deckB.eqFilter.Process(rawL, rawR, m.deckB.eq)
+				rawL *= float32(m.deckB.autoGain)
+				rawR *= float32(m.deckB.autoGain)
+				eqL, eqR := m.deckB.eqFilter.Process(rawL, rawR, m.deckB.eq)
+				bL, bR = m.deckB.djFilter.Process(eqL, eqR, m.deckB.filterPos)
 				bL *= float32(m.deckB.volume)
 				bR *= float32(m.deckB.volume)
 				m.deckB.pos += m.deckB.tempoRatio * (float64(m.deckB.buffer.SampleRate) / float64(m.sampleRate))
@@ -826,9 +993,19 @@ func (m *AudioMixer) RenderBlock(frames int) []float32 {
 			}
 		}
 
-		// Soft-clipping master bus limiter followed by smoothed master volume fader.
-		mixL := float32(math.Tanh(float64(aL+bL)) * m.currentMasterGain)
-		mixR := float32(math.Tanh(float64(aR+bR)) * m.currentMasterGain)
+		var echoInL, echoInR float32
+		if curEchoSend > 0 {
+			if echoDeck == dj.DeckA {
+				echoInL, echoInR = aL, aR
+			} else {
+				echoInL, echoInR = bL, bR
+			}
+		}
+		echoL, echoR := m.dubEcho.Process(echoInL, echoInR, curEchoSend, liveBPM)
+
+		// Transparent C1 ceiling limiter (zero distortion below -1.1 dBFS) + smoothed master volume fader.
+		mixL := float32(TransparentSoftClip(float64(aL+bL+echoL)) * m.currentMasterGain)
+		mixR := float32(TransparentSoftClip(float64(aR+bR+echoR)) * m.currentMasterGain)
 		out[i*2] = mixL
 		out[i*2+1] = mixR
 		sumSqM += float64(mixL*mixL+mixR*mixR) * 0.5
@@ -854,9 +1031,11 @@ func (m *AudioMixer) finishTransitionLocked() {
 	outDeck.liveRMS = 0
 	outDeck.resetUnity()
 
-	// Reset incoming deck volume and EQ to unity, but preserve its live tempoRatio so any
+	// Reset incoming deck volume, filter, and EQ to unity, preserving its live tempoRatio so any
 	// remaining pitch/tempo difference settles imperceptibly via the rate limiter (never snaps).
+	// Note: dubEcho is intentionally NOT cleared here so outgoing's beat-synced echo tail rings out naturally!
 	inDeck.volume = 1.0
+	inDeck.filterPos = 0.0
 	inDeck.eq = dj.EQBandLevels{Low: 1, Mid: 1, High: 1}
 	m.activeDeck = tr.inDeck
 	if tr.inDeck == dj.DeckA {

@@ -793,6 +793,13 @@ func SynthesizeElectronicTrack(spec SynthTrackSpec, sampleRate int) *Buffer {
 			}
 		}
 
+		// 3b. Crisp 4/4 backbeat clap on Beats 2 & 4 during full drop for authentic club bar phrasing.
+		var clap float64
+		if bassGain > 0 && (beatIdx%2 == 1) && tInBeat < 0.055 {
+			clapEnv := math.Exp(-tInBeat * 48.0)
+			clap = (0.65*nextNoise() + 0.35*math.Sin(2.0*math.Pi*1150.0*tInBeat)) * clapEnv * 0.16
+		}
+
 		// 4. Stereo lush chord pad with subtle slow chorus detuning.
 		var padL, padR float64
 		if padGain > 0 {
@@ -819,8 +826,8 @@ func SynthesizeElectronicTrack(spec SynthTrackSpec, sampleRate int) *Buffer {
 		}
 
 		scale := 0.55 * spec.EnergyLevel
-		left := math.Tanh((kick + bass + hat*0.8 + padL + arpL) * scale)
-		right := math.Tanh((kick + bass + hat*1.0 + padR + arpR) * scale)
+		left := math.Tanh((kick + bass + clap + hat*0.8 + padL + arpL) * scale)
+		right := math.Tanh((kick + bass + clap + hat*1.0 + padR + arpR) * scale)
 
 		buf.Samples[i*2] = float32(left)
 		buf.Samples[i*2+1] = float32(right)

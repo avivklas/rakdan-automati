@@ -4,7 +4,7 @@
   const $ = (id) => document.getElementById(id);
 
   let currentMode = "sequential";
-  let currentStrategy = "conservative";
+  let currentStrategy = "party";
   let pendingStrategy = null;
   let strategyLockUntil = 0;
   let lastSnapshot = null;
@@ -27,9 +27,18 @@
   let clientNoticeUntil = 0;
 
   const STRATEGY_DESCRIPTIONS = {
-    conservative: "Classic energy-threshold cue-in/out & midpoint bass swap",
+    party: "BPM, 4/4 bars & beat/rhythm/vocal-aware party transitions (bass swap, drop slam, vocal overlay, filter/echo)",
     keep_the_beat: "Always start where the beat starts — never cue into a no-beat phase",
     mashup: "Keep outgoing beat, mash incoming voice/melody over it, then phase the beat in",
+    conservative: "Classic energy-threshold cue-in/out & bass swap",
+  };
+
+  const STYLE_LABELS = {
+    bass_swap: "GROOVE BASS SWAP",
+    drop_cut: "DROP SLAM",
+    vocal_overlay: "VOCAL OVERLAY",
+    filter_sweep: "FILTER + ECHO SWEEP",
+    smooth_fade: "HARMONIC BLEND",
   };
 
   const DEFAULT_HTTPS_CALLBACK = "https://avivklas.github.io/rakdan-automati/callback.html";
@@ -117,6 +126,16 @@
 
   function activeCuePoints(track, strategy) {
     if (!track) return { cueIn: 0, cueOut: 0, inLabel: "CUE IN", outLabel: "CUE OUT" };
+    if (strategy === "party") {
+      const hasBeat = Boolean(track.has_beat);
+      const useRhythm = hasBeat && track.rhythm_cue_in > 0 && track.rhythm_cue_in < (track.beat_cue_in || 0);
+      return {
+        cueIn: useRhythm ? track.rhythm_cue_in : (hasBeat ? (track.beat_cue_in || 0) : (track.optimal_cue_in || 0)),
+        cueOut: (hasBeat && track.beat_cue_out > 0) ? track.beat_cue_out : (track.optimal_cue_out || 0),
+        inLabel: useRhythm ? "GROOVE IN" : (hasBeat ? "BAR IN" : "CUE IN"),
+        outLabel: hasBeat ? "BAR OUT" : "CUE OUT",
+      };
+    }
     if (strategy === "keep_the_beat" || strategy === "mashup") {
       const hasBeat = Boolean(track.has_beat);
       return {
@@ -158,7 +177,7 @@
       ctx.fillStyle = "rgba(152,162,179,0.45)";
       ctx.font = "11px monospace";
       ctx.textAlign = "center";
-      ctx.fillText(deck && deck.analyzing ? "ANALYZING FFT BPM & RMS ENERGY..." : "AWAITING AUDIO BUFFER", cssW / 2, cssH / 2 + 4);
+      ctx.fillText(deck && deck.analyzing ? "ANALYZING BPM, 4/4 BARS & ELEMENTS..." : "AWAITING AUDIO BUFFER", cssW / 2, cssH / 2 + 4);
       ctx.restore();
       return;
     }
@@ -205,32 +224,55 @@
     }
     ctx.globalAlpha = 1;
 
-    // Subtle Beat Presence Strip along bottom edge when beat_curve is available
-    if (Array.isArray(track.beat_curve) && track.beat_curve.length > 0) {
-      const bc = track.beat_curve;
-      const bn = bc.length;
+    // Subtle Beat / Rhythm Presence Strip along bottom edge
+    const rhythmArr = (Array.isArray(track.rhythm_curve) && track.rhythm_curve.length > 0)
+      ? track.rhythm_curve
+      : track.beat_curve;
+    if (Array.isArray(rhythmArr) && rhythmArr.length > 0) {
+      const bn = rhythmArr.length;
       const bw = cssW / bn;
+      const beatArr = Array.isArray(track.beat_curve) ? track.beat_curve : rhythmArr;
       for (let i = 0; i < bn; i++) {
-        if (bc[i] >= 0.30) {
-          ctx.fillStyle = "rgba(56, 178, 114, 0.72)";
+        const bVal = beatArr[i] || 0;
+        const rVal = rhythmArr[i] || 0;
+        if (bVal >= 0.30) {
+          ctx.fillStyle = "rgba(56, 178, 114, 0.78)";
           ctx.fillRect((i / bn) * cssW, cssH - 3, Math.max(1, bw), 3);
+        } else if (rVal >= 0.34) {
+          ctx.fillStyle = "rgba(56, 178, 114, 0.38)";
+          ctx.fillRect((i / bn) * cssW, cssH - 3, Math.max(1, bw), 2);
+        }
+      }
+    }
+
+    // Subtle Vocal Presence Strip along top edge when vocal_curve is detected
+    if (Array.isArray(track.vocal_curve) && track.vocal_curve.length > 0) {
+      const vc = track.vocal_curve;
+      const vn = vc.length;
+      const vw = cssW / vn;
+      for (let i = 0; i < vn; i++) {
+        if (vc[i] >= 0.40) {
+          ctx.fillStyle = "rgba(184, 125, 247, 0.65)";
+          ctx.fillRect((i / vn) * cssW, 0, Math.max(1, vw), 2.5);
         }
       }
     }
 
     const cues = activeCuePoints(track, strategy);
+    const planStyle = (plan && plan.style) || (strategy === "mashup" ? "vocal_overlay" : "");
 
-    // Highlight mashup vocal/melody lead-in zone on incoming deck when active
-    const isIncomingMashup =
-      strategy === "mashup" &&
+    // Highlight vocal-overlay or pre-drop lead-in zone on incoming deck when active
+    const isIncomingPreDrop =
+      (strategy === "mashup" || planStyle === "vocal_overlay" || planStyle === "drop_cut") &&
       plan &&
       plan.incoming_track_id === track.id &&
       typeof plan.incoming_start === "number" &&
-      plan.incoming_start < cues.cueIn &&
+      plan.incoming_start < (track.beat_cue_in || cues.cueIn) &&
       durNs > 0;
-    if (isIncomingMashup) {
+    if (isIncomingPreDrop) {
+      const dropNs = track.beat_cue_in || cues.cueIn;
       const x1 = Math.max(0, (plan.incoming_start / durNs) * cssW);
-      const x2 = Math.min(cssW, (cues.cueIn / durNs) * cssW);
+      const x2 = Math.min(cssW, (dropNs / durNs) * cssW);
       if (x2 > x1 + 1) {
         ctx.fillStyle = "rgba(184, 125, 247, 0.16)";
         ctx.fillRect(x1, 0, x2 - x1, cssH - 4);
@@ -240,7 +282,7 @@
     // Marker Helper
     const drawMarker = (timeNs, label, color, yOffset = 10) => {
       if (typeof timeNs !== "number" || timeNs < 0 || durNs <= 0) return;
-      if (timeNs === 0 && label !== "MASH IN" && label !== "BEAT IN") return;
+      if (timeNs === 0 && label !== "MASH IN" && label !== "VOX IN" && label !== "BEAT IN" && label !== "BAR IN") return;
       const mx = Math.min(cssW - 2, Math.max(2, (timeNs / durNs) * cssW));
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
@@ -255,9 +297,10 @@
       ctx.fillText(label, mx > cssW - 48 ? mx - 3 : mx + 3, yOffset);
     };
 
-    if (isIncomingMashup) {
-      drawMarker(plan.incoming_start, "MASH IN", "#b87df7", 10);
-      drawMarker(cues.cueIn, cues.inLabel, "#38b272", 21);
+    if (isIncomingPreDrop) {
+      const leadLabel = planStyle === "drop_cut" ? "BUILD IN" : (strategy === "mashup" ? "MASH IN" : "VOX IN");
+      drawMarker(plan.incoming_start, leadLabel, "#b87df7", 10);
+      drawMarker(track.beat_cue_in || cues.cueIn, cues.inLabel, "#38b272", 21);
     } else {
       drawMarker(cues.cueIn, cues.inLabel, "#38b272", 10);
       if (
@@ -271,7 +314,8 @@
     }
     drawMarker(cues.cueOut, cues.outLabel, "#dc5c57", 10);
     if (plan && plan.outgoing_track_id === track.id && plan.trigger_time > 0) {
-      drawMarker(plan.trigger_time, strategy === "mashup" ? "MASH" : "MIX", "#e2a93b", 21);
+      const trigLabel = planStyle === "drop_cut" ? "DROP" : (planStyle === "vocal_overlay" ? "VOX" : "MIX");
+      drawMarker(plan.trigger_time, trigLabel, "#e2a93b", 21);
     }
 
     // Live Playhead
@@ -624,7 +668,7 @@
       }
     }
 
-    let strategy = snap.cue_strategy || currentStrategy || "conservative";
+    let strategy = snap.cue_strategy || currentStrategy || "party";
     if (pendingStrategy) {
       if (snap.cue_strategy === pendingStrategy || Date.now() > strategyLockUntil) {
         pendingStrategy = null;
@@ -639,7 +683,7 @@
     });
     const stratDescEl = $("strategy-desc");
     if (stratDescEl) {
-      stratDescEl.textContent = STRATEGY_DESCRIPTIONS[strategy] || STRATEGY_DESCRIPTIONS.conservative;
+      stratDescEl.textContent = STRATEGY_DESCRIPTIONS[strategy] || STRATEGY_DESCRIPTIONS.party;
     }
 
     // Decks
@@ -670,26 +714,23 @@
     } else if (snap.state === "mixing" && plan) {
       const prog = snap.mix_progress || 0;
       const pct = Math.round(prog * 100);
-      const planStrat = plan.strategy || strategy;
-      if (planStrat === "mashup") {
+      const planStyle = plan.style || (plan.strategy === "mashup" ? "vocal_overlay" : "bass_swap");
+      const styleBadge = STYLE_LABELS[planStyle] || "PARTY MIX";
+      if (planStyle === "vocal_overlay" || planStyle === "drop_cut") {
         const swap = plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.88;
         const swapPct = Math.round(swap * 100);
-        const phase = prog < swap - 0.02 ? "VOX OVER BEAT" : prog <= swap + 0.02 ? "SHARP DROP" : "LOCKED IN";
-        $("mix-plan-summary").textContent = `MASHUP ${pct}% · ${phase} · DROP @ ${swapPct}%${harmonicTag}`;
-      } else if (planStrat === "keep_the_beat") {
-        $("mix-plan-summary").textContent = `BEAT MIX ${pct}% · ${plan.transition_bars} BARS${harmonicTag} · BASS SWAP @ 50%`;
+        const phase = prog < swap - 0.02
+          ? (planStyle === "drop_cut" ? "HPF BUILD" : "VOX OVER BEAT")
+          : prog <= swap + 0.02 ? "BEAT 1 DROP" : "LOCKED IN";
+        $("mix-plan-summary").textContent = `${styleBadge} ${pct}% · ${phase} · DROP @ ${swapPct}%${harmonicTag}`;
       } else {
-        $("mix-plan-summary").textContent = `MIXING ${pct}% · ${plan.transition_bars} BARS${harmonicTag} · BASS SWAP @ 50%`;
+        const swapPct = Math.round((plan.beat_swap_progress > 0 ? plan.beat_swap_progress : 0.5) * 100);
+        $("mix-plan-summary").textContent = `${styleBadge} ${pct}% · ${plan.transition_bars} BARS${harmonicTag} · SWAP @ ${swapPct}%`;
       }
     } else if (plan) {
-      const planStrat = plan.strategy || strategy;
-      if (planStrat === "mashup") {
-        $("mix-plan-summary").textContent = `ARMED MASHUP @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · SHARP DROP`;
-      } else if (planStrat === "keep_the_beat") {
-        $("mix-plan-summary").textContent = `ARMED BEAT MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
-      } else {
-        $("mix-plan-summary").textContent = `ARMED MIX @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · TARGET ${plan.target_bpm.toFixed(1)} BPM`;
-      }
+      const planStyle = plan.style || (plan.strategy === "mashup" ? "vocal_overlay" : "bass_swap");
+      const styleBadge = STYLE_LABELS[planStyle] || "PARTY MIX";
+      $("mix-plan-summary").textContent = `ARMED ${styleBadge} @ ${formatTime(plan.trigger_time)} · ${plan.transition_bars} BARS${harmonicTag} · ${plan.target_bpm.toFixed(1)} BPM`;
     } else {
       $("mix-plan-summary").textContent = "No transition armed";
     }
