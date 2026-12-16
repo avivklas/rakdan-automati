@@ -152,8 +152,8 @@ func ComputeBassSwapEQ(progress float64) (outEQ dj.EQBandLevels, inEQ dj.EQBandL
 		lowIn = 1.0
 	default:
 		t := (progress - 0.42) / 0.16
-		lowOut = math.Cos(t * (math.Pi / 2.0))
-		lowIn = math.Sin(t * (math.Pi / 2.0))
+		lowOut = 0.08 + 0.92*math.Cos(t*(math.Pi/2.0))
+		lowIn = 0.08 + 0.92*math.Sin(t*(math.Pi/2.0))
 	}
 
 	outEQ = dj.EQBandLevels{

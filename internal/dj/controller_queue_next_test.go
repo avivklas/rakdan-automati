@@ -601,15 +601,24 @@ func TestControllerSetStrategyLiveRearmsStandby(t *testing.T) {
 		t.Fatalf("CmdLoadPlaylist failed: %v", err)
 	}
 
-	// Default strategy is conservative -> IncomingStart == OptimalCueIn (2s).
+	// Default strategy is party -> Smart Party DJ plans bar-locked vocal overlay / groove transition.
 	snap := waitSnapshot(t, ctrl, func(s TelemetrySnapshot) bool {
 		return s.DeckA.Track != nil && s.DeckB.Track != nil && s.CurrentPlan != nil
 	})
-	if snap.CueStrategy != StrategyConservative || snap.CurrentPlan.Strategy != StrategyConservative {
-		t.Fatalf("expected default conservative strategy, got snap=%q plan=%+v", snap.CueStrategy, snap.CurrentPlan)
+	if snap.CueStrategy != StrategyParty || snap.CurrentPlan.Strategy != StrategyParty {
+		t.Fatalf("expected default party strategy, got snap=%q plan=%+v", snap.CueStrategy, snap.CurrentPlan)
 	}
-	if snap.CurrentPlan.IncomingStart != 2*time.Second {
-		t.Fatalf("expected conservative IncomingStart=2s, got %v", snap.CurrentPlan.IncomingStart)
+	if snap.CurrentPlan.EffectiveStyle() == StyleSmoothFade {
+		t.Fatalf("expected default party strategy not to rely on smooth_fade on rhythmic tracks: %+v", snap.CurrentPlan)
+	}
+
+	// Switch live to conservative -> re-arms with OptimalCueIn (2s).
+	if err := ctrl.SendCommand(ctx, Command{Type: CmdSetStrategy, Strategy: StrategyConservative}); err != nil {
+		t.Fatalf("CmdSetStrategy(conservative) failed: %v", err)
+	}
+	snap = ctrl.Snapshot()
+	if snap.CueStrategy != StrategyConservative || snap.CurrentPlan == nil || snap.CurrentPlan.IncomingStart != 2*time.Second {
+		t.Fatalf("expected re-armed conservative plan with IncomingStart=2s, got snap=%q plan=%+v", snap.CueStrategy, snap.CurrentPlan)
 	}
 
 	// Switch live to keep_the_beat -> Deck A stays playing, Deck B plan re-arms with BeatCueIn (14s).
@@ -648,11 +657,16 @@ func TestControllerSetStrategyLiveRearmsStandby(t *testing.T) {
 
 func TestControllerFirstSongPlaysFromStartAcrossStrategies(t *testing.T) {
 	strategies := []struct {
-		strategy          CueStrategy
-		wantStandbyCueIn  time.Duration
-		wantPlanStartLT   time.Duration
+		strategy           CueStrategy
+		wantStandbyCueIn   time.Duration
+		wantPlanStartLT    time.Duration
 		wantPlanStartExact time.Duration
 	}{
+		{
+			strategy:         StrategyParty,
+			wantStandbyCueIn: 14 * time.Second,
+			wantPlanStartLT:  14 * time.Second,
+		},
 		{
 			strategy:           StrategyConservative,
 			wantStandbyCueIn:   2 * time.Second,
