@@ -908,6 +908,9 @@ func (m *Manager) doSpotifyGET(ctx context.Context, httpClient *http.Client, end
 }
 
 func (m *Manager) doSpotifyGETWithRetry(ctx context.Context, httpClient *http.Client, endpoint string, out any, allowRefreshRetry bool) (int, error) {
+	if err := validateSpotifyEndpoint(m.baseURL(), endpoint); err != nil {
+		return 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, err
