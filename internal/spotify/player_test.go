@@ -149,6 +149,28 @@ func TestSpotifyConnectPlayerEndpoints(t *testing.T) {
 	}
 }
 
+func TestRejectUntrustedSpotifyAPIBaseURL(t *testing.T) {
+	mgr := NewManager("")
+	mgr.method = "oauth_pkce"
+	mgr.httpClient = http.DefaultClient
+	mgr.apiBaseURL = "http://169.254.169.254"
+
+	if _, err := mgr.ListDevices(context.Background()); err == nil {
+		t.Fatal("ListDevices accepted an untrusted API base URL")
+	}
+}
+
+func TestRejectUntrustedSpotifyEndpoint(t *testing.T) {
+	mgr := NewManager("")
+	mgr.method = "oauth_pkce"
+	mgr.httpClient = http.DefaultClient
+	mgr.apiBaseURL = "https://api.spotify.com/v1"
+
+	if _, err := mgr.doSpotifyJSON(context.Background(), http.MethodGet, "https://169.254.169.254/me/player", nil, nil); err == nil {
+		t.Fatal("doSpotifyJSON accepted an untrusted endpoint")
+	}
+}
+
 func TestSpotifyConnectPlayer401RefreshRetry(t *testing.T) {
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -197,4 +219,3 @@ func TestSpotifyConnectPlayer401RefreshRetry(t *testing.T) {
 		t.Fatalf("unexpected devices after refresh retry: %+v", devs)
 	}
 }
-

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"rakdan-automati/internal/dj"
@@ -33,9 +35,97 @@ func (m *Manager) doSpotifyJSON(ctx context.Context, method, endpoint string, pa
 	return m.doSpotifyJSONWithRetry(ctx, method, endpoint, payload, out, true)
 }
 
-func (m *Manager) doSpotifyJSONWithRetry(ctx context.Context, method, endpoint string, payload any, out any, allowRefreshRetry bool) (int, error) {
-	httpClient, _, err := m.userHTTPClient()
+var allowedSpotifyAPIPaths = map[string]bool{
+	"/me/player/devices": true,
+	"/me/player":         true,
+	"/me/player/play":    true,
+	"/me/player/pause":   true,
+	"/me/player/next":    true,
+	"/me/player/queue":   true,
+	"/me/player/volume":  true,
+	"/me/player/shuffle": true,
+}
+
+func isAllowedSpotifyAPIPath(apiPath string) bool {
+	if allowedSpotifyAPIPaths[apiPath] {
+		return true
+	}
+	segments := strings.Split(strings.Trim(apiPath, "/"), "/")
+	if len(segments) == 1 && segments[0] == "me" {
+		return false
+	}
+	if len(segments) == 2 && segments[0] == "playlists" && segments[1] != "" {
+		return true
+	}
+	if len(segments) == 3 && segments[0] == "playlists" && segments[1] != "" && (segments[2] == "items" || segments[2] == "tracks") {
+		return true
+	}
+	if apiPath == "/me/playlists" {
+		return true
+	}
+	return false
+}
+
+func validatedSpotifyBaseURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("invalid Spotify API base URL")
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return nil, fmt.Errorf("invalid Spotify API base URL scheme")
+	}
+	if u.Hostname() == "api.spotify.com" {
+		return u, nil
+	}
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	if host == "localhost" || (ip != nil && ip.IsLoopback()) {
+		return u, nil
+	}
+	return nil, fmt.Errorf("untrusted Spotify API base URL")
+}
+
+func spotifyEndpoint(baseURL, apiPath string, query url.Values) (string, error) {
+	if !isAllowedSpotifyAPIPath(apiPath) {
+		return "", fmt.Errorf("untrusted Spotify API endpoint")
+	}
+	base, err := validatedSpotifyBaseURL(baseURL)
 	if err != nil {
+		return "", err
+	}
+	base.Path = strings.TrimRight(base.Path, "/") + apiPath
+	base.RawPath = ""
+	base.RawQuery = query.Encode()
+	base.Fragment = ""
+	return base.String(), nil
+}
+
+func validateSpotifyEndpoint(baseURL, endpoint string) error {
+	base, err := validatedSpotifyBaseURL(baseURL)
+	if err != nil {
+		return err
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("invalid Spotify API endpoint")
+	}
+	basePath := strings.TrimRight(base.Path, "/")
+	apiPath := strings.TrimPrefix(u.Path, basePath)
+	if !isAllowedSpotifyAPIPath(apiPath) {
+		return fmt.Errorf("untrusted Spotify API endpoint")
+	}
+	if u.Scheme != base.Scheme || u.Host != base.Host {
+		return fmt.Errorf("untrusted Spotify API endpoint")
+	}
+	return nil
+}
+
+func (m *Manager) doSpotifyJSONWithRetry(ctx context.Context, method, endpoint string, payload any, out any, allowRefreshRetry bool) (int, error) {
+	httpClient, baseURL, err := m.userHTTPClient()
+	if err != nil {
+		return 0, err
+	}
+	if err := validateSpotifyEndpoint(baseURL, endpoint); err != nil {
 		return 0, err
 	}
 
@@ -120,7 +210,11 @@ func (m *Manager) ListDevices(ctx context.Context) ([]dj.SpotifyDevice, error) {
 	}
 
 	var resp apiDevicesResponse
-	if _, err := m.doSpotifyJSON(ctx, http.MethodGet, baseURL+"/me/player/devices", nil, &resp); err != nil {
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player/devices", nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := m.doSpotifyJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
 		return nil, err
 	}
 
@@ -168,7 +262,11 @@ func (m *Manager) PlaybackState(ctx context.Context) (*dj.SpotifyPlaybackState, 
 	}
 
 	var raw apiPlaybackStateResponse
-	status, err := m.doSpotifyJSON(ctx, http.MethodGet, baseURL+"/me/player", nil, &raw)
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player", nil)
+	if err != nil {
+		return nil, err
+	}
+	status, err := m.doSpotifyJSON(ctx, http.MethodGet, endpoint, nil, &raw)
 	if err != nil {
 		return nil, err
 	}
@@ -216,18 +314,6 @@ func (m *Manager) PlaybackState(ctx context.Context) (*dj.SpotifyPlaybackState, 
 	return st, nil
 }
 
-func appendDeviceParam(endpoint, deviceID string) string {
-	deviceID = strings.TrimSpace(deviceID)
-	if deviceID == "" {
-		return endpoint
-	}
-	sep := "?"
-	if strings.Contains(endpoint, "?") {
-		sep = "&"
-	}
-	return endpoint + sep + "device_id=" + url.QueryEscape(deviceID)
-}
-
 // StartPlayback starts full-length real audio playback on the target Spotify Connect device.
 // Pass contextURI (e.g. "spotify:playlist:...") to play an entire playlist natively, OR
 // pass trackURIs to play a custom-ordered sequence (e.g. Random mode).
@@ -257,7 +343,14 @@ func (m *Manager) StartPlayback(ctx context.Context, deviceID string, contextURI
 		body["position_ms"] = positionMS
 	}
 
-	endpoint := appendDeviceParam(baseURL+"/me/player/play", deviceID)
+	query := url.Values{}
+	if deviceID = strings.TrimSpace(deviceID); deviceID != "" {
+		query.Set("device_id", deviceID)
+	}
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player/play", query)
+	if err != nil {
+		return err
+	}
 	status, err := m.doSpotifyJSON(ctx, http.MethodPut, endpoint, body, nil)
 	if err != nil {
 		if status == http.StatusNotFound {
@@ -274,7 +367,14 @@ func (m *Manager) ResumePlayback(ctx context.Context, deviceID string) error {
 	if err != nil {
 		return err
 	}
-	endpoint := appendDeviceParam(baseURL+"/me/player/play", deviceID)
+	query := url.Values{}
+	if deviceID = strings.TrimSpace(deviceID); deviceID != "" {
+		query.Set("device_id", deviceID)
+	}
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player/play", query)
+	if err != nil {
+		return err
+	}
 	_, err = m.doSpotifyJSON(ctx, http.MethodPut, endpoint, nil, nil)
 	return err
 }
@@ -285,7 +385,14 @@ func (m *Manager) PausePlayback(ctx context.Context, deviceID string) error {
 	if err != nil {
 		return err
 	}
-	endpoint := appendDeviceParam(baseURL+"/me/player/pause", deviceID)
+	query := url.Values{}
+	if deviceID = strings.TrimSpace(deviceID); deviceID != "" {
+		query.Set("device_id", deviceID)
+	}
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player/pause", query)
+	if err != nil {
+		return err
+	}
 	_, err = m.doSpotifyJSON(ctx, http.MethodPut, endpoint, nil, nil)
 	return err
 }
@@ -296,7 +403,14 @@ func (m *Manager) NextTrack(ctx context.Context, deviceID string) error {
 	if err != nil {
 		return err
 	}
-	endpoint := appendDeviceParam(baseURL+"/me/player/next", deviceID)
+	query := url.Values{}
+	if deviceID = strings.TrimSpace(deviceID); deviceID != "" {
+		query.Set("device_id", deviceID)
+	}
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player/next", query)
+	if err != nil {
+		return err
+	}
 	_, err = m.doSpotifyJSON(ctx, http.MethodPost, endpoint, nil, nil)
 	return err
 }
@@ -311,8 +425,14 @@ func (m *Manager) AddToQueue(ctx context.Context, deviceID string, trackURI stri
 	if trackURI == "" {
 		return fmt.Errorf("track URI is required")
 	}
-	endpoint := fmt.Sprintf("%s/me/player/queue?uri=%s", baseURL, url.QueryEscape(trackURI))
-	endpoint = appendDeviceParam(endpoint, deviceID)
+	query := url.Values{"uri": []string{trackURI}}
+	if deviceID = strings.TrimSpace(deviceID); deviceID != "" {
+		query.Set("device_id", deviceID)
+	}
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player/queue", query)
+	if err != nil {
+		return err
+	}
 	_, err = m.doSpotifyJSON(ctx, http.MethodPost, endpoint, nil, nil)
 	return err
 }
@@ -328,8 +448,14 @@ func (m *Manager) SetVolume(ctx context.Context, deviceID string, volumePercent 
 	} else if volumePercent > 100 {
 		volumePercent = 100
 	}
-	endpoint := fmt.Sprintf("%s/me/player/volume?volume_percent=%d", baseURL, volumePercent)
-	endpoint = appendDeviceParam(endpoint, deviceID)
+	query := url.Values{"volume_percent": []string{strconv.Itoa(volumePercent)}}
+	if deviceID = strings.TrimSpace(deviceID); deviceID != "" {
+		query.Set("device_id", deviceID)
+	}
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player/volume", query)
+	if err != nil {
+		return err
+	}
 	_, err = m.doSpotifyJSON(ctx, http.MethodPut, endpoint, nil, nil)
 	return err
 }
@@ -344,8 +470,14 @@ func (m *Manager) SetShuffle(ctx context.Context, deviceID string, shuffle bool)
 	if shuffle {
 		state = "true"
 	}
-	endpoint := fmt.Sprintf("%s/me/player/shuffle?state=%s", baseURL, state)
-	endpoint = appendDeviceParam(endpoint, deviceID)
+	query := url.Values{"state": []string{state}}
+	if deviceID = strings.TrimSpace(deviceID); deviceID != "" {
+		query.Set("device_id", deviceID)
+	}
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player/shuffle", query)
+	if err != nil {
+		return err
+	}
 	_, err = m.doSpotifyJSON(ctx, http.MethodPut, endpoint, nil, nil)
 	return err
 }
@@ -364,6 +496,10 @@ func (m *Manager) TransferPlayback(ctx context.Context, deviceID string, play bo
 		"device_ids": []string{deviceID},
 		"play":       play,
 	}
-	_, err = m.doSpotifyJSON(ctx, http.MethodPut, baseURL+"/me/player", payload, nil)
+	endpoint, err := spotifyEndpoint(baseURL, "/me/player", nil)
+	if err != nil {
+		return err
+	}
+	_, err = m.doSpotifyJSON(ctx, http.MethodPut, endpoint, payload, nil)
 	return err
 }
